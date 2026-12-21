@@ -289,31 +289,34 @@ pub fn project_attempt(state: &RunState, attempt: &Attempt) -> serde_json::Value
         })
     });
     let val_rec = state.attempt_validity.get(&attempt.id);
-    let (validity, drift_reason, drift_source, drifted_paths) = match val_rec.map(|r| &r.validity) {
-        Some(ExecutionValidity::Uncertain {
-            reason,
-            source,
-            drifted_paths,
-            ..
-        }) => (
-            "uncertain",
-            Some(drift_reason_label(*reason)),
-            Some(change_source_label(source)),
-            drifted_paths.clone(),
-        ),
-        Some(ExecutionValidity::Stale {
-            reason,
-            source,
-            drifted_paths,
-            ..
-        }) => (
-            "stale",
-            Some(drift_reason_label(*reason)),
-            Some(change_source_label(source)),
-            drifted_paths.clone(),
-        ),
-        _ => ("valid", None, None, Vec::new()),
-    };
+    let (validity, drift_reason, drift_source, drifted_paths, detected_at_world_revision) =
+        match val_rec.map(|r| &r.validity) {
+            Some(ExecutionValidity::Uncertain {
+                reason,
+                source,
+                drifted_paths,
+                detected_at_world,
+            }) => (
+                "uncertain",
+                Some(drift_reason_label(*reason)),
+                Some(change_source_label(source)),
+                drifted_paths.clone(),
+                Some(detected_at_world.0),
+            ),
+            Some(ExecutionValidity::Stale {
+                reason,
+                source,
+                drifted_paths,
+                detected_at_world,
+            }) => (
+                "stale",
+                Some(drift_reason_label(*reason)),
+                Some(change_source_label(source)),
+                drifted_paths.clone(),
+                Some(detected_at_world.0),
+            ),
+            _ => ("valid", None, None, Vec::new(), None),
+        };
     let base_world_revision = val_rec.map(|r| r.base_world.revision.0);
     let auto_cancel_requested = val_rec.is_some_and(|r| r.auto_cancel_requested);
     let recommended_action = if validity == "valid" {
@@ -346,6 +349,7 @@ pub fn project_attempt(state: &RunState, attempt: &Attempt) -> serde_json::Value
         "drift_source": drift_source,
         "drifted_paths": drifted_paths,
         "base_world_revision": base_world_revision,
+        "detected_at_world_revision": detected_at_world_revision,
         "auto_cancel_requested": auto_cancel_requested,
         "recommended_action": recommended_action,
     })

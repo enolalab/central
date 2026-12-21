@@ -1073,6 +1073,10 @@ fn read_model_projects_world_state_tasks_attempts_and_stale_candidates() {
         "attempt: {att}"
     );
     assert!(att["base_world_revision"].is_u64(), "attempt: {att}");
+    assert!(
+        att["detected_at_world_revision"].is_u64(),
+        "attempt detected_at_world_revision: {att}"
+    );
     assert_eq!(att["auto_cancel_requested"], false, "attempt: {att}");
     assert_eq!(att["recommended_action"], "repair", "attempt: {att}");
 
@@ -1095,6 +1099,10 @@ fn read_model_projects_world_state_tasks_attempts_and_stale_candidates() {
     );
     assert!(cand["base_world_revision"].is_u64(), "cand: {cand}");
     assert!(cand["detected_at_world_revision"].is_u64(), "cand: {cand}");
+    assert_eq!(
+        att["detected_at_world_revision"], cand["detected_at_world_revision"],
+        "attempt and candidate detected_at_world_revision must match: att={att} cand={cand}"
+    );
     assert_eq!(cand["probe_status"], "conflict", "cand: {cand}");
     assert!(
         cand["conflicting_paths"]

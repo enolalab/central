@@ -589,10 +589,49 @@ const blockedNodes = ws.renderDriftModalContents(
     { kind: 'drift_blocked', task: actionState.tasks[0], attempt: actionState.attempts[0] },
     ops,
 );
+await clickButton(findButton(blockedNodes, 'Chạy lại trên nền mới (đặt lại bộ đếm)'));
+assert.equal(calls.at(-1).url, '/v1/runs/run-1/attempts/att-1/restart');
+assert.equal(calls.at(-1).init.method, 'POST');
+assert.deepEqual(JSON.parse(calls.at(-1).init.body), { mode: 'handover' });
 await clickButton(findButton(blockedNodes, 'Tắt tự dừng cho run này'));
 assert.equal(calls.at(-1).url, '/v1/runs/run-1/drift-policy');
 assert.equal(calls.at(-1).init.method, 'PUT');
 assert.deepEqual(JSON.parse(calls.at(-1).init.body), { auto_cancel_on_stale: false });
+
+// Non-live stale attempts (Cancelled) never open the live_stale modal.
+const nonLiveTask = { task_id: 'task-nl', objective: 'Cancelled run', status: 'Pending', auto_restarts_used: 0, drift_blocked: false };
+const cancelledAttempt = {
+    attempt_id: 'att-cancelled',
+    task_id: 'task-nl',
+    status: 'Cancelled',
+    created_at: 200,
+    validity: 'stale',
+    drifted_paths: ['src/auth.rs'],
+    detected_at_world_revision: 2,
+};
+const nonLiveState = baseState({ tasks: [nonLiveTask], attempts: [cancelledAttempt], stale_candidates: [] });
+assert.equal(ws.driftTargetForAttempt(nonLiveState, cancelledAttempt, nonLiveTask), null);
+assert.equal(ws.collectDriftIssues(nonLiveState).length, 0);
+
+// Discarded stale_candidate is excluded from driftTargetForAttempt and collectDriftIssues.
+const completedAttempt = { ...cancelledAttempt, attempt_id: 'att-disc', status: 'Completed' };
+const discardedCandidate = {
+    attempt_id: 'att-disc',
+    task_id: 'task-nl',
+    reason: 'external_drift',
+    reuse: 'Discard',
+    probe_status: 'conflict',
+    has_runnable_checks: false,
+    drifted_paths: ['src/auth.rs'],
+    conflicting_paths: ['src/auth.rs'],
+};
+const discardedState = baseState({
+    tasks: [nonLiveTask],
+    attempts: [completedAttempt],
+    stale_candidates: [discardedCandidate],
+});
+assert.equal(ws.driftTargetForAttempt(discardedState, completedAttempt, nonLiveTask), null);
+assert.equal(ws.collectDriftIssues(discardedState).length, 0);
 
 // Policy section save button sends PUT with auto_cancel_on_stale + max_auto_restarts_per_task.
 const policyBox = ws.buildDriftPolicySection({ run: { state: actionState } }, ops);

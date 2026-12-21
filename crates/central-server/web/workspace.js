@@ -1201,7 +1201,9 @@ function driftTargetForAttempt(state, attempt, task) {
         };
     }
     const candidate = (state.stale_candidates || []).find(
-        item => item.attempt_id === attempt.attempt_id && item.reason === 'external_drift',
+        item => item.attempt_id === attempt.attempt_id
+            && item.reason === 'external_drift'
+            && item.reuse === 'NeedsAssessment',
     );
     if (candidate) {
         return {
@@ -1213,7 +1215,8 @@ function driftTargetForAttempt(state, attempt, task) {
             label: 'Kết quả bị ảnh hưởng bởi drift',
         };
     }
-    if (attempt.validity === 'stale' || attempt.validity === 'uncertain') {
+    if (activeStatuses.has(attempt.status)
+        && (attempt.validity === 'stale' || attempt.validity === 'uncertain')) {
         const detectedAtWorld = driftDetectedWorld(attempt, state);
         return {
             kind: 'live_stale',
@@ -1539,7 +1542,7 @@ function collectDriftIssues(state) {
         }
     }
     for (const candidate of state.stale_candidates || []) {
-        if (candidate.reason !== 'external_drift') continue;
+        if (candidate.reason !== 'external_drift' || candidate.reuse !== 'NeedsAssessment') continue;
         issues.push({
             kind: 'stale_candidate',
             tier: 5,
