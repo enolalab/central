@@ -1333,3 +1333,67 @@ fn missing_previously_observed_repo_fails_closed_with_503() {
 
     let _ = std::fs::rename(&moved_repo, &repo);
 }
+
+#[test]
+fn integration_run_records_sibling_promotion_external_change() {
+    let task_a = "00000000-0000-0000-0000-000000000001";
+    let (repo, head) = fixture_repo("drift-http-sibling-promo");
+    let dir = state_dir("drift-http-sibling-promo-srv");
+    let server = start_server_with_scan(&dir, "200");
+    let token = server.token();
+    let run = setup_repo_run(
+        &server,
+        &repo,
+        &head,
+        940,
+        scoped_plan_json(&["calc.py"], &["notes.txt"]),
+    );
+    let (attempt_a, _) = poll_task_attempt(&server, &run, task_a);
+    let wt_a = find_worktree(&dir, &attempt_a);
+    std::fs::write(wt_a.join("calc.py"), "PROMOTED = 42\n").expect("worker edit");
+
+    let (status, body) = http(
+        "POST",
+        &server.addr,
+        &format!("/v1/runs/{run}/integration/run"),
+        Some(&token),
+        Some(
+            &json!({
+                "attempt": attempt_a,
+                "base": head,
+                "refName": "refs/heads/central-good",
+                "expectedParent": head,
+                "approvedPlan": "dd".repeat(32),
+                "checks": approved_checks(),
+            })
+            .to_string(),
+        ),
+        &[],
+    );
+    assert_eq!(status, 200, "integration/run failed: {status} {body}");
+
+    let snap = get_snapshot(&server, &run);
+    let events = snap["events"].as_array().expect("events array");
+    let sibling_events: Vec<&Value> = events
+        .iter()
+        .filter(|e| {
+            e["kind"] == "WorldStateObserved" && e["payload"]["source_kind"] == "sibling_promotion"
+        })
+        .collect();
+    assert!(
+        !sibling_events.is_empty(),
+        "expected sibling_promotion WorldStateObserved event after HTTP integration/run, got: {events:?}"
+    );
+    assert_eq!(
+        snap["state"]["world_state"]["source_kind"],
+        "sibling_promotion"
+    );
+    assert!(
+        sibling_events[0]["payload"]["touched_paths_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected promoted commit diff path count >= 1, got: {:?}",
+        sibling_events[0]
+    );
+}

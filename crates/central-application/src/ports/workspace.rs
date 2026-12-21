@@ -231,6 +231,20 @@ pub trait WorkspaceManager: Send + Sync {
     /// by the manager); scratch-backed or unknown attempts refuse instead
     /// of inventing a candidate.
     async fn seal_live(&self, attempt: AttemptId) -> Result<CandidateRef, AppError>;
+    /// Verify and register an already-materialized immutable candidate commit
+    /// (such as a drift-reverified commit parented on the new world head) so
+    /// integration promotes that exact commit instead of re-sealing the old
+    /// un-rebased live worktree.
+    async fn seal_existing_commit(
+        &self,
+        attempt: AttemptId,
+        _repo_root: &str,
+        commit: &str,
+    ) -> Result<CandidateRef, AppError> {
+        Err(AppError::Conflict(format!(
+            "workspace manager cannot materialize reverified candidate commit {commit} for attempt {attempt}"
+        )))
+    }
     /// Return the live, manager-owned detached worktree ref for `attempt`,
     /// if one is currently tracked. Defaults to `None` for non-git managers.
     async fn live_workspace_ref(

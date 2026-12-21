@@ -236,8 +236,16 @@ pub fn classify_drift(
     let direct_hits: Vec<String> = normalized_touched
         .iter()
         .filter(|p| {
-            record.footprint.observed_paths.iter().any(|s| path_overlaps(p, s))
-                || record.footprint.declared_scope.iter().any(|s| path_overlaps(p, s))
+            record
+                .footprint
+                .observed_paths
+                .iter()
+                .any(|s| path_overlaps(p, s))
+                || record
+                    .footprint
+                    .declared_scope
+                    .iter()
+                    .any(|s| path_overlaps(p, s))
         })
         .cloned()
         .collect();
@@ -276,7 +284,12 @@ pub fn classify_drift(
 
     let config_hits: Vec<String> = normalized_touched
         .iter()
-        .filter(|p| policy.global_config_patterns.iter().any(|pat| matches_config_pattern(p, pat)))
+        .filter(|p| {
+            policy
+                .global_config_patterns
+                .iter()
+                .any(|pat| matches_config_pattern(p, pat))
+        })
         .cloned()
         .collect();
 

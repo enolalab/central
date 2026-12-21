@@ -1133,6 +1133,17 @@ function latestWorkerAttemptForTask(state, taskId) {
         .sort((left, right) => (right.created_at || 0) - (left.created_at || 0))[0] || null;
 }
 
+function isPostCompletionDriftAttempt(state, attempt, task = null) {
+    if (!attempt || attempt.status !== 'Completed') return false;
+    if (attempt.validity !== 'stale' && attempt.validity !== 'uncertain') return false;
+    const resolvedTask = task || (state?.tasks || []).find(item => item.task_id === attempt.task_id);
+    if (resolvedTask?.status !== 'AwaitingVerification') return false;
+    const hasCandidate = (state?.stale_candidates || []).some(
+        item => item.attempt_id === attempt.attempt_id,
+    );
+    return !hasCandidate;
+}
+
 function driftActionFor(state, mutedKeys = mutedDriftKeys) {
     if (!state) return null;
     const tasks = state.tasks || [];
@@ -1186,6 +1197,29 @@ function driftActionFor(state, mutedKeys = mutedDriftKeys) {
         };
     }
 
+    // Tier 5 fallback: Completed non-valid attempt on AwaitingVerification task
+    // without a stale_candidates entry (routes to restart with handover).
+    const postCompleted = attempts
+        .filter(attempt => !leader.has(attempt.attempt_id)
+            && isPostCompletionDriftAttempt(state, attempt)
+            && !isDriftMuted(attempt, state, mutedKeys))
+        .sort((left, right) => (right.created_at || 0) - (left.created_at || 0))[0];
+    if (postCompleted) {
+        const detectedAtWorld = driftDetectedWorld(postCompleted, state);
+        return {
+            kind: 'live_stale',
+            tier: 5,
+            postCompletion: true,
+            task: tasks.find(item => item.task_id === postCompleted.task_id) || null,
+            attempt: postCompleted,
+            detectedAtWorld,
+            muteKey: driftMuteKey(postCompleted.attempt_id, detectedAtWorld),
+            label: postCompleted.validity === 'stale'
+                ? 'Kết quả hoàn tất bị lỗi thời do drift'
+                : 'Kết quả hoàn tất cần kiểm lại do drift',
+        };
+    }
+
     return null;
 }
 
@@ -1230,6 +1264,21 @@ function driftTargetForAttempt(state, attempt, task) {
                 : 'Lượt đang chạy cần kiểm lại do drift',
         };
     }
+    if (isPostCompletionDriftAttempt(state, attempt, task)) {
+        const detectedAtWorld = driftDetectedWorld(attempt, state);
+        return {
+            kind: 'live_stale',
+            tier: 5,
+            postCompletion: true,
+            task,
+            attempt,
+            detectedAtWorld,
+            muteKey: driftMuteKey(attempt.attempt_id, detectedAtWorld),
+            label: attempt.validity === 'stale'
+                ? 'Kết quả hoàn tất bị lỗi thời do drift'
+                : 'Kết quả hoàn tất cần kiểm lại do drift',
+        };
+    }
     return null;
 }
 
@@ -1255,7 +1304,7 @@ function renderWorkerValidityBadge(attempt) {
 function buildAutoRestartBanner(task, driftPolicy) {
     const used = Number(task?.auto_restarts_used || 0);
     if (!Number.isFinite(used) || used <= 0) return null;
-    const max = driftPolicy?.max_auto_restarts_per_task ?? 1;
+    const max = driftPolicy?.max_auto_restarts_per_task ?? 2;
     const blocked = task?.drift_blocked === true;
     const text = blocked
         ? `Tự dừng & chạy lại đã dừng (${used}/${max}) · Cần bạn xử lý`
@@ -1266,6 +1315,22 @@ function buildAutoRestartBanner(task, driftPolicy) {
 function buildDriftModalSpec(target) {
     if (target?.kind === 'live_stale') {
         const uncertain = target.attempt?.validity === 'uncertain';
+        if (target.postCompletion) {
+            return {
+                title: uncertain
+                    ? 'Kết quả hoàn tất cần kiểm lại do Drift'
+                    : 'Kết quả hoàn tất bị lỗi thời do Drift',
+                primary: {
+                    label: 'Chạy lại trên nền mới với handover',
+                    action: 'restart',
+                    mode: 'handover',
+                },
+                secondary: {
+                    label: 'Để lại (sẽ chặn merge)',
+                    action: 'mute',
+                },
+            };
+        }
         return {
             title: uncertain ? 'Lượt chạy cần kiểm lại do Drift' : 'Lượt đang chạy bị lỗi thời do Drift',
             primary: {
@@ -1369,16 +1434,16 @@ function buildDriftPolicySection(workspace, ops = defaultDriftOps(workspace)) {
     const maxInput = node('input');
     maxInput.type = 'number';
     maxInput.min = '0';
-    maxInput.max = '255';
+    maxInput.max = '10';
     maxInput.step = '1';
-    maxInput.value = String(policy.max_auto_restarts_per_task ?? 1);
+    maxInput.value = String(policy.max_auto_restarts_per_task ?? 2);
 
     const savedNote = node('p', '', 'sm mu');
     const save = button('Lưu chính sách Drift', () => ops.perform(async () => {
         if (!state?.run_id) throw new Error('Chưa có công việc để lưu chính sách Drift.');
         const parsed = Number.parseInt(maxInput.value, 10);
-        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 255 || String(parsed) !== maxInput.value.trim()) {
-            throw new Error('max_auto_restarts_per_task phải là số nguyên từ 0 đến 255.');
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10 || String(parsed) !== maxInput.value.trim()) {
+            throw new Error('max_auto_restarts_per_task phải là số nguyên từ 0 đến 10.');
         }
         await api(runPath(state.run_id, '/drift-policy'), {
             auto_cancel_on_stale: Boolean(toggle.checked),
@@ -1538,6 +1603,20 @@ function collectDriftIssues(state) {
                 detectedAtWorld,
                 muteKey: driftMuteKey(attempt.attempt_id, detectedAtWorld),
                 label: attempt.validity === 'stale' ? 'Lỗi thời' : 'Cần kiểm lại',
+            });
+        } else if (isPostCompletionDriftAttempt(state, attempt)) {
+            const detectedAtWorld = driftDetectedWorld(attempt, state);
+            issues.push({
+                kind: 'live_stale',
+                tier: 5,
+                postCompletion: true,
+                task: tasks.find(item => item.task_id === attempt.task_id) || null,
+                attempt,
+                detectedAtWorld,
+                muteKey: driftMuteKey(attempt.attempt_id, detectedAtWorld),
+                label: attempt.validity === 'stale'
+                    ? 'Kết quả hoàn tất lỗi thời'
+                    : 'Kết quả hoàn tất cần kiểm lại',
             });
         }
     }

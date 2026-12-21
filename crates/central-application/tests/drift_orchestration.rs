@@ -428,6 +428,10 @@ impl WorldObserver for FakeWorldObserver {
 struct FakeWorkspace {
     live_refs: Mutex<HashMap<AttemptId, WorkspaceRef>>,
     sealed_refs: Mutex<HashMap<AttemptId, CandidateRef>>,
+    existing_commits: Mutex<HashMap<String, CandidateRef>>,
+    integrated_candidates: Mutex<Vec<CandidateRef>>,
+    fail_existing_commit: AtomicBool,
+    latest_synced: Mutex<String>,
     auto_calls: AtomicUsize,
 }
 
@@ -436,6 +440,10 @@ impl FakeWorkspace {
         Self {
             live_refs: Mutex::new(HashMap::new()),
             sealed_refs: Mutex::new(HashMap::new()),
+            existing_commits: Mutex::new(HashMap::new()),
+            integrated_candidates: Mutex::new(Vec::new()),
+            fail_existing_commit: AtomicBool::new(false),
+            latest_synced: Mutex::new("base0".to_string()),
             auto_calls: AtomicUsize::new(0),
         }
     }
@@ -487,7 +495,7 @@ impl WorkspaceManager for FakeWorkspace {
         _run: RunId,
         _repo: &str,
     ) -> Result<Option<String>, AppError> {
-        Ok(Some("base0".to_string()))
+        Ok(Some(self.latest_synced.lock().expect("lock").clone()))
     }
     async fn remove_workspace(&self, _workspace: &WorkspaceRef) -> Result<(), AppError> {
         Ok(())
@@ -500,7 +508,31 @@ impl WorkspaceManager for FakeWorkspace {
             .cloned()
             .ok_or_else(|| AppError::NotFound(format!("no live worktree for {attempt}")))
     }
-    async fn live_workspace_ref(&self, attempt: AttemptId) -> Result<Option<WorkspaceRef>, AppError> {
+    async fn seal_existing_commit(
+        &self,
+        attempt: AttemptId,
+        _repo_root: &str,
+        commit: &str,
+    ) -> Result<CandidateRef, AppError> {
+        if self.fail_existing_commit.load(Ordering::SeqCst) {
+            return Err(AppError::NotFound(format!("missing commit {commit}")));
+        }
+        let found = self
+            .existing_commits
+            .lock()
+            .expect("lock")
+            .get(commit)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("unknown commit {commit}")))?;
+        if found.attempt_id != attempt {
+            return Err(AppError::Conflict("attempt mismatch".to_string()));
+        }
+        Ok(found)
+    }
+    async fn live_workspace_ref(
+        &self,
+        attempt: AttemptId,
+    ) -> Result<Option<WorkspaceRef>, AppError> {
         Ok(self.live_refs.lock().expect("lock").get(&attempt).cloned())
     }
     async fn auto_integrate(
@@ -508,6 +540,10 @@ impl WorkspaceManager for FakeWorkspace {
         request: AutoIntegrationRequest,
     ) -> Result<AutoIntegrationReport, AppError> {
         self.auto_calls.fetch_add(1, Ordering::SeqCst);
+        self.integrated_candidates
+            .lock()
+            .expect("lock")
+            .extend(request.candidates);
         Ok(AutoIntegrationReport {
             candidate: "merged".to_string(),
             worktree: "/tmp/int".to_string(),
@@ -612,6 +648,12 @@ fn worker_task(id: TaskId, integration: Option<central_domain::IntegrationSpec>)
     }
 }
 
+fn scoped_task(id: TaskId, scope: &[&str]) -> PlanTaskV1 {
+    let mut task = worker_task(id, None);
+    task.scope = scope.iter().map(|s| s.to_string()).collect();
+    task
+}
+
 fn integration_task(id: TaskId, dep: TaskId) -> PlanTaskV1 {
     PlanTaskV1 {
         id,
@@ -651,7 +693,8 @@ async fn seed_run(
 ) -> (Runtime, RunId) {
     let clock = Arc::new(FakeClock::new(1000));
     let run_id = ids.next_run_id();
-    let runtime = Runtime::new(store, clock, ids.clone(), agent, run_id).with_system_actor(sys().id);
+    let runtime =
+        Runtime::new(store, clock, ids.clone(), agent, run_id).with_system_actor(sys().id);
     let plan = PlanDocumentV1 {
         version: 1,
         goal: "drift test".to_string(),
@@ -829,7 +872,11 @@ async fn dispatch_once_settles_cancel_via_command_not_replace_state() {
         .expect("drift");
 
     runtime.dispatch_once(run_id).await.expect("dispatch_once");
-    assert_eq!(store.replace_calls(), 0, "cancel settlement must not use replace_state");
+    assert_eq!(
+        store.replace_calls(),
+        0,
+        "cancel settlement must not use replace_state"
+    );
     assert!(
         store
             .events_of(run_id)
@@ -905,7 +952,10 @@ async fn dispatch_once_settles_cancel_via_command_not_replace_state() {
         )
         .await
         .expect("restart");
-    runtime.dispatch_once(run_id).await.expect("dispatch_once 2");
+    runtime
+        .dispatch_once(run_id)
+        .await
+        .expect("dispatch_once 2");
     assert_eq!(store.replace_calls(), 0);
     assert!(
         store
@@ -930,7 +980,10 @@ async fn pre_promotion_validity_gate_rejects_stale_before_auto_integrate() {
         Arc::clone(&store),
         Arc::clone(&agent),
         Arc::clone(&ids),
-        vec![worker_task(task_id, None), integration_task(int_task, task_id)],
+        vec![
+            worker_task(task_id, None),
+            integration_task(int_task, task_id),
+        ],
     )
     .await;
     runtime
@@ -1100,9 +1153,16 @@ async fn commit_worker_result_fenced_self_clears_disjoint_and_fences_with_probe_
         evidence_paths: Vec::new(),
         summary: "done".to_string(),
     };
-    commit_worker_result_fenced(&runtime, Some(&obs), Some(&ws), user(), attempt_ok, report_ok)
-        .await
-        .expect("fenced commit ok");
+    commit_worker_result_fenced(
+        &runtime,
+        Some(&obs),
+        Some(&ws),
+        user(),
+        attempt_ok,
+        report_ok,
+    )
+    .await
+    .expect("fenced commit ok");
 
     let after_ok = store.load(run_id).await.unwrap().unwrap();
     assert!(after_ok.attempt_validity[&attempt_ok].validity.is_valid());
@@ -1169,8 +1229,14 @@ async fn commit_worker_result_fenced_self_clears_disjoint_and_fences_with_probe_
         .stale_candidates
         .get(&attempt_stale)
         .expect("must quarantine stale candidate");
-    assert!(matches!(stale_cand.reason, StaleReason::ExternalDrift { .. }));
-    assert_eq!(stale_cand.candidate_commit.as_deref(), Some("real-commit-stale"));
+    assert!(matches!(
+        stale_cand.reason,
+        StaleReason::ExternalDrift { .. }
+    ));
+    assert_eq!(
+        stale_cand.candidate_commit.as_deref(),
+        Some("real-commit-stale")
+    );
     assert_eq!(obs.probe_calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
         stale_cand.last_probe,
@@ -1197,7 +1263,10 @@ async fn reverify_stale_candidate_handles_checks_and_no_checks_branches() {
         Arc::clone(&store),
         Arc::clone(&agent),
         Arc::clone(&ids),
-        vec![worker_task(task_id, None), integration_task(int_id, task_id)],
+        vec![
+            worker_task(task_id, None),
+            integration_task(int_id, task_id),
+        ],
     )
     .await;
     runtime
@@ -1298,7 +1367,10 @@ async fn reverify_stale_candidate_handles_checks_and_no_checks_branches() {
     assert_eq!(passing_runner.calls.lock().unwrap().len(), 1);
     assert_eq!(ws.auto_calls.load(Ordering::SeqCst), 0);
     let after1 = store.load(run_id).await.unwrap().unwrap();
-    assert_eq!(after1.tasks[&task_id].status, TaskStatus::AwaitingVerification);
+    assert_eq!(
+        after1.tasks[&task_id].status,
+        TaskStatus::AwaitingVerification
+    );
     assert!(after1.attempt_validity[&attempt].validity.is_valid());
 
     // Branch 2: has_runnable_checks == false -> re-seals on new base without check runner
@@ -1389,7 +1461,10 @@ async fn reverify_stale_candidate_handles_checks_and_no_checks_branches() {
     assert!(ok2);
     assert!(obs2.temp_created.lock().unwrap().is_empty());
     let after2 = store2.load(run_id2).await.unwrap().unwrap();
-    assert_eq!(after2.tasks[&task2].status, TaskStatus::AwaitingVerification);
+    assert_eq!(
+        after2.tasks[&task2].status,
+        TaskStatus::AwaitingVerification
+    );
     assert!(after2.attempt_validity[&attempt2].validity.is_valid());
 
     // Post-completion drift without stale_candidates returns explicit Conflict guiding RestartStaleAttempt
@@ -1405,7 +1480,15 @@ async fn reverify_stale_candidate_handles_checks_and_no_checks_branches() {
         vec![worker_task(task3, None)],
     )
     .await;
-    start_attempt(&runtime3, &ids3, task3, attempt3, None, vec!["src/a.rs".to_string()]).await;
+    start_attempt(
+        &runtime3,
+        &ids3,
+        task3,
+        attempt3,
+        None,
+        vec!["src/a.rs".to_string()],
+    )
+    .await;
     let st3 = store3.load(run_id3).await.unwrap().unwrap();
     let crit3 = criteria_hash(&st3.tasks[&task3]);
     runtime3
@@ -1591,7 +1674,10 @@ fn build_drift_handover_withholds_sensitive_diffs_redacts_all_and_caps_size() {
         "keys/client.pfx",
         "config/credentials.json",
     ] {
-        assert!(is_sensitive_path(sensitive), "expected sensitive: {sensitive}");
+        assert!(
+            is_sensitive_path(sensitive),
+            "expected sensitive: {sensitive}"
+        );
     }
     assert!(!is_sensitive_path("src/main.rs"));
 
@@ -1720,10 +1806,7 @@ async fn respond_error_and_cancel_in_same_dispatch_once_succeed_without_stale_re
             CommandEnvelope {
                 id: ids.next_command_id(),
                 expected_revision: None,
-                command: Command::ApproveAction {
-                    key,
-                    preview_hash,
-                },
+                command: Command::ApproveAction { key, preview_hash },
             },
         )
         .await
@@ -1763,7 +1846,10 @@ async fn respond_error_and_cancel_in_same_dispatch_once_succeed_without_stale_re
         .expect("mixed batch must not fail with StaleRevision");
     assert_eq!(store.replace_calls(), 1);
     let final_state = store.load(run_id).await.unwrap().unwrap();
-    assert_eq!(final_state.attempts[&attempt].status, AttemptStatus::Cancelled);
+    assert_eq!(
+        final_state.attempts[&attempt].status,
+        AttemptStatus::Cancelled
+    );
     assert!(store
         .events_of(run_id)
         .iter()
@@ -1785,7 +1871,10 @@ async fn dispatcher_integration_gate_and_sibling_promotion_and_start_dispatch_an
         Arc::clone(&store),
         Arc::clone(&agent),
         Arc::clone(&ids),
-        vec![worker_task(task_w, None), integration_task(task_int, task_w)],
+        vec![
+            worker_task(task_w, None),
+            integration_task(task_int, task_w),
+        ],
     )
     .await;
     // Set repository to an existing directory so dispatch_integration passes its dir check.
@@ -1796,20 +1885,19 @@ async fn dispatcher_integration_gate_and_sibling_promotion_and_start_dispatch_an
     // Seed initial world and dispatch worker attempt with real workspace manager.
     let obs = Arc::new(FakeWorldObserver::new(base_snapshot(0, "h0", "f0")));
     let ws = Arc::new(FakeWorkspace::new());
-    let resolver: Arc<central_application::scheduler::ProfileResolver> =
-        Arc::new(|_s, _t, _a| {
-            Some(ResolvedProfile {
-                id: central_domain::ProfileId::from_u128(1),
-                provider: "fake".to_string(),
-                model: "fake".to_string(),
-                effort: "low".to_string(),
-                skills: Vec::new(),
-                subagents: Vec::new(),
-                permissions: Vec::new(),
-                fallbacks: Vec::new(),
-                hash: ContentHash::from_hex("pf"),
-            })
-        });
+    let resolver: Arc<central_application::scheduler::ProfileResolver> = Arc::new(|_s, _t, _a| {
+        Some(ResolvedProfile {
+            id: central_domain::ProfileId::from_u128(1),
+            provider: "fake".to_string(),
+            model: "fake".to_string(),
+            effort: "low".to_string(),
+            skills: Vec::new(),
+            subagents: Vec::new(),
+            permissions: Vec::new(),
+            fallbacks: Vec::new(),
+            hash: ContentHash::from_hex("pf"),
+        })
+    });
     let dispatcher = Dispatcher::new(
         Arc::clone(&store) as Arc<dyn Store>,
         Arc::new(FakeClock::new(2000)),
@@ -2128,7 +2216,10 @@ async fn dispatch_integration_emits_sibling_promotion_before_scan_notify() {
         Arc::clone(&store),
         Arc::clone(&agent),
         Arc::clone(&ids),
-        vec![worker_task(task_w, None), integration_task(task_int, task_w)],
+        vec![
+            worker_task(task_w, None),
+            integration_task(task_int, task_w),
+        ],
     )
     .await;
     let mut st = store.load(run_id).await.unwrap().unwrap();
@@ -2279,8 +2370,697 @@ async fn dispatch_integration_emits_sibling_promotion_before_scan_notify() {
     .with_drift_urgent(Some(Arc::clone(&urgent)))
     .with_scan_notify(Some(scan_notify));
 
-    dispatcher.dispatch_queued(run_id).await.expect("integrate ok");
+    dispatcher
+        .dispatch_queued(run_id)
+        .await
+        .expect("integrate ok");
     assert!(saw_sibling_on_notify.load(Ordering::SeqCst));
     assert!(urgent.load(Ordering::Acquire));
     assert_eq!(ws.auto_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn redaction_scrubs_quoted_values_with_spaces_and_escapes() {
+    let input = concat!(
+        "API_SECRET=\"super secret value\"\n",
+        "OTHER_TOKEN='multi \\'quoted\\' secret'\n",
+        "token: \"foo bar \\\"baz\\\" qux\"\n",
+        "unterminated_key=\"keep hidden to eol\n",
+        "safe=visible",
+    );
+    let out = redact_text(input);
+    assert_eq!(
+        out,
+        concat!(
+            "API_SECRET=\"[redacted]\"\n",
+            "OTHER_TOKEN='[redacted]'\n",
+            "token: \"[redacted]\"\n",
+            "unterminated_key=\"[redacted]\n",
+            "safe=visible",
+        )
+    );
+}
+
+#[tokio::test]
+async fn dispatch_integration_uses_reverified_candidate_commit_and_fails_closed_when_missing() {
+    let store = Arc::new(MemoryStore::default());
+    let agent = Arc::new(FakeAgent::new());
+    let ids = Arc::new(FakeIds::new());
+    let task_w = TaskId::from_u128(110);
+    let task_int = TaskId::from_u128(111);
+    let attempt_w = AttemptId::from_u128(112);
+    let attempt_int = AttemptId::from_u128(113);
+    let (runtime, run_id) = seed_run(
+        Arc::clone(&store),
+        Arc::clone(&agent),
+        Arc::clone(&ids),
+        vec![
+            scoped_task(task_w, &["src/a.rs"]),
+            integration_task(task_int, task_w),
+        ],
+    )
+    .await;
+    let mut state = store.load(run_id).await.unwrap().unwrap();
+    state.repository = std::env::temp_dir().to_string_lossy().into_owned();
+    store.replace_state(&state, state.revision).await.unwrap();
+
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::QueueAttempt {
+                    attempt: attempt_w,
+                    task: task_w,
+                    input: "work".to_string(),
+                    resources: Vec::new(),
+                    max_parallel: 2,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::StartDispatch {
+                    attempt: attempt_w,
+                    base_world: Some(base_snapshot(0, "base0", "")),
+                    declared_scope: vec!["src/a.rs".to_string()],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .execute(
+            sys(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordExternalChange {
+                    snapshot: base_snapshot(0, "head1", "f1"),
+                    change: ExternalChange {
+                        world_revision: WorldRevision(0),
+                        source: ChangeSource::RepositoryHead,
+                        from_fingerprint: "base0:".to_string(),
+                        to_fingerprint: "head1:f1".to_string(),
+                        touched_paths: ["src/a.rs".to_string()].into_iter().collect(),
+                        at: Timestamp(1000),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let crit = criteria_hash(&store.load(run_id).await.unwrap().unwrap().tasks[&task_w]);
+    let old_commit = "1".repeat(40);
+    let reverified_commit = "2".repeat(40);
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordWorkerResult {
+                    attempt: attempt_w,
+                    input_hash: ContentHash::from_hex("in-r"),
+                    candidate_hash: ContentHash::from_hex("cand-r"),
+                    criteria_hash: crit.clone(),
+                    candidate_commit: Some(old_commit.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .execute(
+            sys(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordDriftReverification {
+                    attempt: attempt_w,
+                    world_revision: WorldRevision(1),
+                    candidate_hash: ContentHash::from_hex(reverified_commit.clone()),
+                    candidate_commit: Some(reverified_commit.clone()),
+                    check_evidence: vec!["ok".to_string()],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .submit_verdict(
+            verifier(),
+            task_w,
+            attempt_w,
+            VerificationV1 {
+                version: 1,
+                subject_hash: ContentHash::from_hex(reverified_commit.clone()),
+                criteria_hash: crit,
+                outcome: VerificationOutcome::Pass,
+                evidence_ids: vec!["in-r".to_string()],
+                findings: "ok".to_string(),
+            },
+            VerifierContext {
+                verifier_thread: "v-r".to_string(),
+                environment: "test".to_string(),
+                check_refs: Vec::new(),
+                failed_criteria: Vec::new(),
+                verifier_wrote_tracked_source: false,
+                tainted_evidence: Vec::new(),
+                same_session_override: false,
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::QueueAttempt {
+                    attempt: attempt_int,
+                    task: task_int,
+                    input: "integrate".to_string(),
+                    resources: Vec::new(),
+                    max_parallel: 2,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let obs = Arc::new(FakeWorldObserver::new(base_snapshot(1, "head1", "f1")));
+    let ws = Arc::new(FakeWorkspace::new());
+    ws.sealed_refs.lock().unwrap().insert(
+        attempt_w,
+        CandidateRef {
+            attempt_id: attempt_w,
+            commit: old_commit.clone(),
+            tree: "t-old".to_string(),
+            parent: "base0".to_string(),
+        },
+    );
+    ws.existing_commits.lock().unwrap().insert(
+        reverified_commit.clone(),
+        CandidateRef {
+            attempt_id: attempt_w,
+            commit: reverified_commit.clone(),
+            tree: "t-new".to_string(),
+            parent: "head1".to_string(),
+        },
+    );
+    let resolver: Arc<central_application::scheduler::ProfileResolver> =
+        Arc::new(|_s, _t, _a| None);
+    let dispatcher = central_application::dispatcher::Dispatcher::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(FakeClock::new(4000)),
+        Arc::clone(&ids) as Arc<dyn IdSource>,
+        Arc::clone(&agent) as Arc<dyn AgentGateway>,
+        resolver,
+        BTreeMap::new(),
+        user(),
+    )
+    .with_workspace_manager(Some(Arc::clone(&ws) as Arc<dyn WorkspaceManager>))
+    .with_world_observer(Some(Arc::clone(&obs) as Arc<dyn WorldObserver>));
+
+    // When candidate_commit cannot be materialized, fail with Conflict instead of promoting old commit.
+    ws.fail_existing_commit.store(true, Ordering::SeqCst);
+    let err = dispatcher
+        .dispatch_queued(run_id)
+        .await
+        .expect_err("must fail with Conflict when reverified candidate_commit cannot materialize");
+    assert!(matches!(err, AppError::Conflict(_)), "got {err:?}");
+    assert_eq!(ws.auto_calls.load(Ordering::SeqCst), 0);
+
+    // When materialized cleanly, integrate the exact reverified candidate_commit.
+    ws.fail_existing_commit.store(false, Ordering::SeqCst);
+    dispatcher
+        .dispatch_queued(run_id)
+        .await
+        .expect("integrate reverified ok");
+    let integrated = ws.integrated_candidates.lock().unwrap().clone();
+    assert_eq!(integrated.len(), 1);
+    assert_eq!(integrated[0].commit, reverified_commit);
+    assert_ne!(integrated[0].commit, old_commit);
+}
+
+#[tokio::test]
+async fn sibling_promotion_retries_stale_revision_and_uses_fallback_base() {
+    struct FlakyStore {
+        inner: MemoryStore,
+        remaining_conflicts: AtomicUsize,
+    }
+    #[async_trait]
+    impl Store for FlakyStore {
+        async fn load(&self, id: RunId) -> Result<Option<RunState>, AppError> {
+            self.inner.load(id).await
+        }
+        async fn receipt(
+            &self,
+            actor: ActorId,
+            id: CommandId,
+        ) -> Result<Option<Receipt>, AppError> {
+            self.inner.receipt(actor, id).await
+        }
+        async fn commit(&self, batch: CommitBatch) -> Result<Receipt, AppError> {
+            if self.remaining_conflicts.load(Ordering::SeqCst) > 0 {
+                self.remaining_conflicts.fetch_sub(1, Ordering::SeqCst);
+                return Err(AppError::Conflict(
+                    "expected revision 0 does not match current revision 1".to_string(),
+                ));
+            }
+            self.inner.commit(batch).await
+        }
+        async fn pending(&self, id: RunId) -> Result<Vec<OutboxIntent>, AppError> {
+            self.inner.pending(id).await
+        }
+        async fn list_run_ids(&self) -> Result<Vec<RunId>, AppError> {
+            self.inner.list_run_ids().await
+        }
+        async fn outbox(&self, id: RunId) -> Result<Vec<OutboxIntent>, AppError> {
+            self.inner.outbox(id).await
+        }
+        async fn transition_outbox(
+            &self,
+            id: IntentId,
+            expected: OutboxStatus,
+            next: OutboxStatus,
+        ) -> Result<bool, AppError> {
+            self.inner.transition_outbox(id, expected, next).await
+        }
+        async fn replace_state(
+            &self,
+            state: &RunState,
+            expected_revision: Revision,
+        ) -> Result<(), AppError> {
+            self.inner.replace_state(state, expected_revision).await
+        }
+        async fn events(&self, id: RunId) -> Result<Vec<Event>, AppError> {
+            self.inner.events(id).await
+        }
+    }
+
+    let base_store = Arc::new(MemoryStore::default());
+    let agent = Arc::new(FakeAgent::new());
+    let ids = Arc::new(FakeIds::new());
+    let (_seed_rt, run_id) = seed_run(
+        Arc::clone(&base_store),
+        Arc::clone(&agent),
+        Arc::clone(&ids),
+        vec![scoped_task(TaskId::from_u128(120), &["src/p.rs"])],
+    )
+    .await;
+    let seeded_state = base_store.load(run_id).await.unwrap().unwrap();
+    let flaky = Arc::new(FlakyStore {
+        inner: MemoryStore::default(),
+        remaining_conflicts: AtomicUsize::new(2),
+    });
+    flaky
+        .inner
+        .inner
+        .lock()
+        .unwrap()
+        .states
+        .insert(run_id, seeded_state);
+    let rt = Runtime::new(
+        Arc::clone(&flaky) as Arc<dyn Store>,
+        Arc::new(FakeClock::new(5000)),
+        Arc::clone(&ids) as Arc<dyn IdSource>,
+        Arc::clone(&agent) as Arc<dyn AgentGateway>,
+        run_id,
+    )
+    .with_system_actor(sys().id);
+
+    let obs = FakeWorldObserver::new(base_snapshot(0, "head_new", "f0"));
+    *obs.diff.lock().unwrap() = ["src/p.rs".to_string()].into_iter().collect();
+    let rev = central_application::validity::record_sibling_promotion_with_retry(
+        &rt,
+        &obs,
+        Path::new("."),
+        "",
+        "head_new",
+        "fallback_base",
+    )
+    .await
+    .expect("must retry stale_revision and succeed");
+    assert_eq!(rev, WorldRevision(1));
+    assert_eq!(flaky.remaining_conflicts.load(Ordering::SeqCst), 0);
+    let after = flaky.load(run_id).await.unwrap().unwrap();
+    assert_eq!(after.recent_external_changes.len(), 1);
+    assert_eq!(
+        after.recent_external_changes[0].source,
+        ChangeSource::SiblingPromotion
+    );
+    assert!(after.recent_external_changes[0]
+        .touched_paths
+        .contains("src/p.rs"));
+}
+
+#[tokio::test]
+async fn lagging_base_world_anchors_at_zero_and_detects_drift() {
+    let store = Arc::new(MemoryStore::default());
+    let agent = Arc::new(FakeAgent::new());
+    let ids = Arc::new(FakeIds::new());
+    let task_w = TaskId::from_u128(130);
+    let attempt_w = AttemptId::from_u128(131);
+    let (runtime, run_id) = seed_run(
+        Arc::clone(&store),
+        Arc::clone(&agent),
+        Arc::clone(&ids),
+        vec![scoped_task(task_w, &["src/lag.rs"])],
+    )
+    .await;
+    // Initial world already sits at head_new with no prior from_fingerprint.
+    runtime
+        .execute(
+            sys(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordExternalChange {
+                    snapshot: base_snapshot(0, "head_new", "f1"),
+                    change: ExternalChange {
+                        world_revision: WorldRevision(0),
+                        source: ChangeSource::WorkingTreeDirty,
+                        from_fingerprint: String::new(),
+                        to_fingerprint: "head_new:f1".to_string(),
+                        touched_paths: BTreeSet::new(),
+                        at: Timestamp(1000),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let mut state = store.load(run_id).await.unwrap().unwrap();
+    state.repository = std::env::temp_dir().to_string_lossy().into_owned();
+    store.replace_state(&state, state.revision).await.unwrap();
+
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::QueueAttempt {
+                    attempt: attempt_w,
+                    task: task_w,
+                    input: "lag".to_string(),
+                    resources: Vec::new(),
+                    max_parallel: 2,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let ws = Arc::new(FakeWorkspace::new());
+    *ws.latest_synced.lock().unwrap() = "head_old".to_string();
+    let obs = Arc::new(FakeWorldObserver::new(base_snapshot(1, "head_new", "f1")));
+    *obs.diff.lock().unwrap() = ["src/lag.rs".to_string()].into_iter().collect();
+    let resolver: Arc<central_application::scheduler::ProfileResolver> = Arc::new(|_s, _t, _a| {
+        Some(ResolvedProfile {
+            id: central_domain::ProfileId::from_u128(1),
+            provider: "fake".to_string(),
+            model: "fake".to_string(),
+            effort: "low".to_string(),
+            skills: Vec::new(),
+            subagents: Vec::new(),
+            permissions: Vec::new(),
+            fallbacks: Vec::new(),
+            hash: ContentHash::from_hex("pf"),
+        })
+    });
+    let dispatcher = central_application::dispatcher::Dispatcher::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(FakeClock::new(2000)),
+        Arc::clone(&ids) as Arc<dyn IdSource>,
+        Arc::clone(&agent) as Arc<dyn AgentGateway>,
+        resolver,
+        BTreeMap::new(),
+        user(),
+    )
+    .with_workspace_manager(Some(Arc::clone(&ws) as Arc<dyn WorkspaceManager>))
+    .with_world_observer(Some(Arc::clone(&obs) as Arc<dyn WorldObserver>));
+
+    dispatcher.dispatch_queued(run_id).await.unwrap();
+    let after_dispatch = store.load(run_id).await.unwrap().unwrap();
+    let val = &after_dispatch.attempt_validity[&attempt_w];
+    assert_eq!(val.base_world.revision, WorldRevision(0));
+    assert_eq!(val.base_world.head_ref, "head_old");
+
+    // Pre-promotion gate refuses even before observer diff runs.
+    let gate_err = pre_promotion_validity_gate(&after_dispatch, &[attempt_w])
+        .expect_err("lagging base with unrecorded head diff must fail closed");
+    assert_eq!(gate_err.code(), "stale_target");
+
+    // Observer records lagging head_old -> head_new diff once (no duplicate on second call).
+    let rev = central_application::validity::record_external_change_if_drifted(
+        &runtime,
+        obs.as_ref(),
+        Path::new("."),
+        ChangeSource::WorkingTreeDirty,
+        "drift_check",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rev, Some(WorldRevision(2)));
+    let second = central_application::validity::record_external_change_if_drifted(
+        &runtime,
+        obs.as_ref(),
+        Path::new("."),
+        ChangeSource::WorkingTreeDirty,
+        "drift_check",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second, None);
+    let after_obs = store.load(run_id).await.unwrap().unwrap();
+    let gate_err2 = pre_promotion_validity_gate(&after_obs, &[attempt_w])
+        .expect_err("overlapping lagging diff must refuse promotion");
+    assert_eq!(gate_err2.code(), "stale_target");
+}
+
+#[tokio::test]
+async fn reverify_runner_factory_scopes_work_root_and_drop_guard_cleans_temp_wt() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct PendingCheckRunner;
+    #[async_trait]
+    impl CheckRunner for PendingCheckRunner {
+        async fn run(&self, _request: CheckRequest) -> Result<CheckEvidence, AppError> {
+            std::future::pending().await
+        }
+    }
+
+    struct TempWtObserver {
+        wt: PathBuf,
+    }
+    #[async_trait]
+    impl WorldObserver for TempWtObserver {
+        async fn observe_snapshot(
+            &self,
+            _repo_root: &Path,
+            now: Timestamp,
+        ) -> Result<ObservedWorld, AppError> {
+            Ok(ObservedWorld {
+                snapshot: WorldSnapshot {
+                    revision: WorldRevision(1),
+                    source_kind: "git".to_string(),
+                    head_ref: "h1".to_string(),
+                    dirty_fingerprint: "f1".to_string(),
+                    dirty_digests: BTreeMap::new(),
+                    observed_at: now,
+                },
+                dirty_digests: BTreeMap::new(),
+            })
+        }
+        async fn diff_paths(
+            &self,
+            _repo_root: &Path,
+            _from_head: &str,
+            _to_head: &str,
+            _from_dirty: &BTreeMap<String, String>,
+            _to_dirty: &BTreeMap<String, String>,
+        ) -> Result<BTreeSet<String>, AppError> {
+            Ok(BTreeSet::new())
+        }
+        async fn observed_worktree_paths(
+            &self,
+            _worktree: &Path,
+            _base_commit: &str,
+        ) -> Result<Vec<String>, AppError> {
+            Ok(Vec::new())
+        }
+        async fn probe_clean_apply(
+            &self,
+            _repo_root: &Path,
+            _base_commit: &str,
+            _target_head: &str,
+            _candidate_commit: &str,
+        ) -> Result<ApplyProbe, AppError> {
+            Ok(ApplyProbe::Clean {
+                merged_tree: "tree1".to_string(),
+            })
+        }
+        async fn materialize_clean_candidate(
+            &self,
+            _repo_root: &Path,
+            _merged_tree: &str,
+            _target_head: &str,
+        ) -> Result<String, AppError> {
+            Ok("mat1".to_string())
+        }
+        async fn create_temp_detached_worktree(
+            &self,
+            _repo_root: &Path,
+            _commit: &str,
+        ) -> Result<PathBuf, AppError> {
+            std::fs::create_dir_all(&self.wt).expect("create temp wt");
+            Ok(self.wt.clone())
+        }
+        async fn remove_temp_worktree(
+            &self,
+            _repo_root: &Path,
+            _worktree: &Path,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(MemoryStore::default());
+    let agent = Arc::new(FakeAgent::new());
+    let ids = Arc::new(FakeIds::new());
+    let task_w = TaskId::from_u128(140);
+    let task_int = TaskId::from_u128(141);
+    let attempt = AttemptId::from_u128(142);
+    let (runtime, run_id) = seed_run(
+        Arc::clone(&store),
+        Arc::clone(&agent),
+        Arc::clone(&ids),
+        vec![
+            scoped_task(task_w, &["src/d.rs"]),
+            integration_task(task_int, task_w),
+        ],
+    )
+    .await;
+    let mut state = store.load(run_id).await.unwrap().unwrap();
+    state.repository = std::env::temp_dir().to_string_lossy().into_owned();
+    store.replace_state(&state, state.revision).await.unwrap();
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::QueueAttempt {
+                    attempt,
+                    task: task_w,
+                    input: "work".to_string(),
+                    resources: Vec::new(),
+                    max_parallel: 2,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::StartDispatch {
+                    attempt,
+                    base_world: Some(base_snapshot(0, "h0", "")),
+                    declared_scope: vec!["src/d.rs".to_string()],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .execute(
+            sys(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordExternalChange {
+                    snapshot: base_snapshot(0, "h1", "f1"),
+                    change: ExternalChange {
+                        world_revision: WorldRevision(0),
+                        source: ChangeSource::RepositoryHead,
+                        from_fingerprint: "h0:".to_string(),
+                        to_fingerprint: "h1:f1".to_string(),
+                        touched_paths: ["src/d.rs".to_string()].into_iter().collect(),
+                        at: Timestamp(1000),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let crit = criteria_hash(&store.load(run_id).await.unwrap().unwrap().tasks[&task_w]);
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordWorkerResult {
+                    attempt,
+                    input_hash: ContentHash::from_hex("in-d"),
+                    candidate_hash: ContentHash::from_hex("cand-d"),
+                    criteria_hash: crit,
+                    candidate_commit: Some("cand1".to_string()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "central-drift-wt-00000000-0000-4000-8000-{:012x}",
+        std::process::id()
+    ));
+    let wt_dir = base_dir.join("wt");
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let obs = TempWtObserver { wt: wt_dir.clone() };
+    let seen_root = Arc::new(Mutex::new(None::<PathBuf>));
+    let seen_clone = Arc::clone(&seen_root);
+    let factory = move |wt: &Path| -> Result<PendingCheckRunner, AppError> {
+        *seen_clone.lock().unwrap() = Some(wt.to_path_buf());
+        Ok(PendingCheckRunner)
+    };
+    {
+        let mut fut = Box::pin(
+            central_application::validity::reverify_stale_candidate_with_runner_factory(
+                &runtime,
+                &obs,
+                Some(factory),
+                attempt,
+            ),
+        );
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+        assert_eq!(seen_root.lock().unwrap().as_ref(), Some(&wt_dir));
+        assert!(base_dir.exists(), "temp wt exists while future is live");
+    }
+    assert!(
+        !base_dir.exists(),
+        "TempWorktreeGuard must clean up central-drift-wt-<uuid> on early future drop"
+    );
 }

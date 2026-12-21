@@ -675,7 +675,7 @@
     ],
     "responses": {
      "200": {
-      "description": "{ world_state, changes_recorded, impacted_attempts }"
+      "description": "{ observer_available, world_state, changes_recorded, impacted_attempts }"
      },
      "400": {
       "description": "validation_failed"
@@ -1240,6 +1240,12 @@
            }
           },
           "base_world_revision": {
+           "type": [
+            "integer",
+            "null"
+           ]
+          },
+          "detected_at_world_revision": {
            "type": [
             "integer",
             "null"

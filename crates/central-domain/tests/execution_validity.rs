@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use central_domain::{
-    AttemptValidityRecord, ChangeSource, DriftPolicy, DriftReason, ExecutionValidity,
-    ExternalChange, ResourceFootprint, RunId, RunState, Timestamp, WorldRevision, WorldSnapshot,
-    classify_drift, normalize_path, reevaluate_with_footprint,
+    classify_drift, normalize_path, reevaluate_with_footprint, AttemptValidityRecord, ChangeSource,
+    DriftPolicy, DriftReason, ExecutionValidity, ExternalChange, ResourceFootprint, RunId,
+    RunState, Timestamp, WorldRevision, WorldSnapshot,
 };
 
 fn snap(rev: u64, head: &str) -> WorldSnapshot {
@@ -42,14 +42,21 @@ fn record(rev: u64, scope: &[&str], observed: &[&str]) -> AttemptValidityRecord 
 
 #[test]
 fn normalize_windows_and_relative_prefixes() {
-    assert_eq!(normalize_path(r".\crates\auth\src\lib.rs"), "crates/auth/src/lib.rs");
+    assert_eq!(
+        normalize_path(r".\crates\auth\src\lib.rs"),
+        "crates/auth/src/lib.rs"
+    );
     assert_eq!(normalize_path("./crates/auth/"), "crates/auth");
 }
 
 #[test]
 fn direct_prefix_overlap_marks_stale_with_sibling_reason() {
     let rec = record(1, &["crates/auth/"], &[]);
-    let ch = change(2, ChangeSource::SiblingPromotion, &[r"crates\auth\login.rs"]);
+    let ch = change(
+        2,
+        ChangeSource::SiblingPromotion,
+        &[r"crates\auth\login.rs"],
+    );
     assert_eq!(
         classify_drift(&rec, &ch, &DriftPolicy::default()),
         ExecutionValidity::Stale {
@@ -65,22 +72,41 @@ fn direct_prefix_overlap_marks_stale_with_sibling_reason() {
 fn unrelated_path_keeps_valid() {
     let rec = record(1, &["crates/auth/"], &[]);
     let ch = change(2, ChangeSource::WorkingTreeDirty, &["docs/notes.md"]);
-    assert_eq!(classify_drift(&rec, &ch, &DriftPolicy::default()), ExecutionValidity::Valid);
+    assert_eq!(
+        classify_drift(&rec, &ch, &DriftPolicy::default()),
+        ExecutionValidity::Valid
+    );
 }
 
 #[test]
 fn global_config_change_marks_uncertain_and_never_downgrades() {
     let mut rec = record(1, &["crates/auth/"], &[]);
     let policy = DriftPolicy::default();
-    rec.validity = classify_drift(&rec, &change(2, ChangeSource::RepositoryHead, &["Cargo.toml"]), &policy);
-    assert!(matches!(rec.validity, ExecutionValidity::Uncertain { reason: DriftReason::GlobalConfigChanged, .. }));
+    rec.validity = classify_drift(
+        &rec,
+        &change(2, ChangeSource::RepositoryHead, &["Cargo.toml"]),
+        &policy,
+    );
+    assert!(matches!(
+        rec.validity,
+        ExecutionValidity::Uncertain {
+            reason: DriftReason::GlobalConfigChanged,
+            ..
+        }
+    ));
     let after = reevaluate_with_footprint(
         &rec,
         &[change(2, ChangeSource::RepositoryHead, &["Cargo.toml"])],
         WorldRevision(0),
         &policy,
     );
-    assert!(matches!(after, ExecutionValidity::Uncertain { reason: DriftReason::GlobalConfigChanged, .. }));
+    assert!(matches!(
+        after,
+        ExecutionValidity::Uncertain {
+            reason: DriftReason::GlobalConfigChanged,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -89,17 +115,26 @@ fn unknown_footprint_self_clears_when_observed_paths_are_disjoint_and_history_in
     let policy = DriftPolicy::default();
     let ch = change(2, ChangeSource::WorkingTreeDirty, &["README.md"]);
     rec.validity = classify_drift(&rec, &ch, &policy);
-    assert!(matches!(rec.validity, ExecutionValidity::Uncertain { reason: DriftReason::UnknownFootprint, .. }));
+    assert!(matches!(
+        rec.validity,
+        ExecutionValidity::Uncertain {
+            reason: DriftReason::UnknownFootprint,
+            ..
+        }
+    ));
 
     rec.footprint.observed_paths = BTreeSet::from(["src/feature.rs".to_string()]);
     assert_eq!(
-        reevaluate_with_footprint(&rec, &[ch.clone()], WorldRevision(1), &policy),
+        reevaluate_with_footprint(&rec, std::slice::from_ref(&ch), WorldRevision(1), &policy),
         ExecutionValidity::Valid
     );
     // Truncated ring buffer fails closed: stays Uncertain.
     assert!(matches!(
         reevaluate_with_footprint(&rec, &[ch], WorldRevision(2), &policy),
-        ExecutionValidity::Uncertain { reason: DriftReason::UnknownFootprint, .. }
+        ExecutionValidity::Uncertain {
+            reason: DriftReason::UnknownFootprint,
+            ..
+        }
     ));
 }
 
@@ -139,7 +174,7 @@ fn unknown_footprint_requires_real_observed_paths_to_self_clear() {
     assert!(!rec.footprint.has_observed_paths());
     assert!(rec.footprint.is_empty());
     assert!(matches!(
-        reevaluate_with_footprint(&rec, &[ch.clone()], WorldRevision(1), &policy),
+        reevaluate_with_footprint(&rec, std::slice::from_ref(&ch), WorldRevision(1), &policy),
         ExecutionValidity::Uncertain {
             reason: DriftReason::UnknownFootprint,
             ..

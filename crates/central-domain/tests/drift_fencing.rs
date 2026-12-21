@@ -137,9 +137,14 @@ fn seed_running_worker(scope: &[&str]) -> (RunState, TaskId, AttemptId) {
     )
     .unwrap()
     .next;
-    state = decide(&state, &actor_user(), &Command::ProposePlan { plan }, Timestamp(2))
-        .unwrap()
-        .next;
+    state = decide(
+        &state,
+        &actor_user(),
+        &Command::ProposePlan { plan },
+        Timestamp(2),
+    )
+    .unwrap()
+    .next;
     state = decide(
         &state,
         &actor_user(),
@@ -202,9 +207,14 @@ fn seed_worker_and_integration(scope: &[&str]) -> (RunState, TaskId, AttemptId, 
     )
     .unwrap()
     .next;
-    state = decide(&state, &actor_user(), &Command::ProposePlan { plan }, Timestamp(2))
-        .unwrap()
-        .next;
+    state = decide(
+        &state,
+        &actor_user(),
+        &Command::ProposePlan { plan },
+        Timestamp(2),
+    )
+    .unwrap()
+    .next;
     state = decide(
         &state,
         &actor_user(),
@@ -345,7 +355,13 @@ fn record_external_change_marks_overlapping_worker_stale_and_skips_leader_and_in
     )));
 
     // Finish and pass worker via drift reverification, then dispatch integration task.
-    let d_res = record_worker_result(&d1.next, worker_task, worker_attempt, Some("abc123"), Timestamp(11));
+    let d_res = record_worker_result(
+        &d1.next,
+        worker_task,
+        worker_attempt,
+        Some("abc123"),
+        Timestamp(11),
+    );
     let d_rev = decide(
         &d_res.next,
         &actor_sys(),
@@ -427,7 +443,10 @@ fn record_external_change_marks_overlapping_worker_stale_and_skips_leader_and_in
         .unwrap()
         .next;
     }
-    assert_eq!(s_unscoped.recent_external_changes.len(), MAX_RECENT_EXTERNAL_CHANGES);
+    assert_eq!(
+        s_unscoped.recent_external_changes.len(),
+        MAX_RECENT_EXTERNAL_CHANGES
+    );
     assert_eq!(s_unscoped.oldest_retained_world_revision, WorldRevision(2));
     let d_fp = decide(
         &s_unscoped,
@@ -572,15 +591,13 @@ fn auto_cancel_goes_reconciling_then_cancelled_then_ready_and_caps_at_blocked() 
         Timestamp(10),
     )
     .unwrap();
-    assert_eq!(d1.next.attempts[&attempt_id].status, AttemptStatus::Reconciling);
+    assert_eq!(
+        d1.next.attempts[&attempt_id].status,
+        AttemptStatus::Reconciling
+    );
     assert!(d1.next.attempt_validity[&attempt_id].auto_cancel_requested);
     assert!(d1.next.resource_claims.contains_key("db:test"));
-    assert_eq!(
-        d1.effects,
-        vec![Effect::CancelAttempt {
-            attempt_id
-        }]
-    );
+    assert_eq!(d1.effects, vec![Effect::CancelAttempt { attempt_id }]);
 
     let d2 = decide(
         &d1.next,
@@ -592,7 +609,10 @@ fn auto_cancel_goes_reconciling_then_cancelled_then_ready_and_caps_at_blocked() 
         Timestamp(11),
     )
     .unwrap();
-    assert_eq!(d2.next.attempts[&attempt_id].status, AttemptStatus::Cancelled);
+    assert_eq!(
+        d2.next.attempts[&attempt_id].status,
+        AttemptStatus::Cancelled
+    );
     assert!(!d2.next.resource_claims.contains_key("db:test"));
     assert_eq!(d2.next.tasks[&task_id].status, TaskStatus::Ready);
     assert_eq!(d2.next.auto_restarts_used.get(&task_id).copied(), Some(1));
@@ -701,7 +721,10 @@ fn auto_cancel_goes_reconciling_then_cancelled_then_ready_and_caps_at_blocked() 
         Timestamp(11),
     )
     .unwrap();
-    assert_eq!(du2.next.attempts[&attempt_u].status, AttemptStatus::UnknownOutcome);
+    assert_eq!(
+        du2.next.attempts[&attempt_u].status,
+        AttemptStatus::UnknownOutcome
+    );
     assert!(du2.next.resource_claims.contains_key("db:test"));
 }
 
@@ -735,14 +758,12 @@ fn settle_cancellation_never_rolls_back_cancelled_when_gates_close() {
         Timestamp(11),
     )
     .unwrap();
-    assert_eq!(d_req.next.attempts[&attempt_id].status, AttemptStatus::Reconciling);
-    assert!(d_req.next.pending_stale_restarts.contains_key(&attempt_id));
     assert_eq!(
-        d_req.effects,
-        vec![Effect::CancelAttempt {
-            attempt_id
-        }]
+        d_req.next.attempts[&attempt_id].status,
+        AttemptStatus::Reconciling
     );
+    assert!(d_req.next.pending_stale_restarts.contains_key(&attempt_id));
+    assert_eq!(d_req.effects, vec![Effect::CancelAttempt { attempt_id }]);
 
     // Pause run before cancellation settles: gate is now closed!
     let paused = decide(&d_req.next, &actor_user(), &Command::Pause, Timestamp(12))
@@ -758,16 +779,26 @@ fn settle_cancellation_never_rolls_back_cancelled_when_gates_close() {
         Timestamp(13),
     )
     .unwrap();
-    assert_eq!(settled.next.attempts[&attempt_id].status, AttemptStatus::Cancelled);
+    assert_eq!(
+        settled.next.attempts[&attempt_id].status,
+        AttemptStatus::Cancelled
+    );
     assert!(!settled.next.resource_claims.contains_key("db:test"));
-    assert!(!settled.next.pending_stale_restarts.contains_key(&attempt_id));
+    assert!(!settled
+        .next
+        .pending_stale_restarts
+        .contains_key(&attempt_id));
     assert!(!settled.next.attempts.contains_key(&new_attempt));
     assert_eq!(settled.next.tasks[&task_id].status, TaskStatus::Ready);
 
     // Cancel race: if attempt already reached Completed before SettleAttemptCancellation arrives,
     // never regress Completed -> Cancelled!
-    let completed = record_worker_result(&stale, task_id, attempt_id, Some("abc"), Timestamp(14)).next;
-    assert_eq!(completed.attempts[&attempt_id].status, AttemptStatus::Completed);
+    let completed =
+        record_worker_result(&stale, task_id, attempt_id, Some("abc"), Timestamp(14)).next;
+    assert_eq!(
+        completed.attempts[&attempt_id].status,
+        AttemptStatus::Completed
+    );
     let race = decide(
         &completed,
         &actor_sys(),
@@ -778,8 +809,14 @@ fn settle_cancellation_never_rolls_back_cancelled_when_gates_close() {
         Timestamp(15),
     )
     .unwrap();
-    assert_eq!(race.next.attempts[&attempt_id].status, AttemptStatus::Completed);
-    assert_eq!(race.next.tasks[&task_id].status, TaskStatus::AwaitingVerification);
+    assert_eq!(
+        race.next.attempts[&attempt_id].status,
+        AttemptStatus::Completed
+    );
+    assert_eq!(
+        race.next.tasks[&task_id].status,
+        TaskStatus::AwaitingVerification
+    );
 }
 
 #[test]
@@ -975,7 +1012,10 @@ fn restart_stale_attempt_rejects_reconciling_failed_unknown_and_unblocks_capped_
     )
     .unwrap();
     assert_eq!(d_unblock.next.tasks[&c_task].status, TaskStatus::Running);
-    assert_eq!(d_unblock.next.auto_restarts_used.get(&c_task).copied(), Some(0));
+    assert_eq!(
+        d_unblock.next.auto_restarts_used.get(&c_task).copied(),
+        Some(0)
+    );
     assert!(!d_unblock.next.drift_blocked_tasks.contains(&c_task));
     assert_eq!(d_unblock.next.attempts[&a2].status, AttemptStatus::Queued);
     assert_eq!(d_unblock.next.attempt_predecessor[&a2], c_attempt);
@@ -1029,8 +1069,14 @@ fn record_worker_result_fences_stale_into_stale_candidate_while_keeping_awaiting
     .next;
 
     let d_res = record_worker_result(&stale, task_id, attempt_id, Some("deadbeef"), Timestamp(11));
-    assert_eq!(d_res.next.tasks[&task_id].status, TaskStatus::AwaitingVerification);
-    assert_eq!(d_res.next.attempts[&attempt_id].status, AttemptStatus::Completed);
+    assert_eq!(
+        d_res.next.tasks[&task_id].status,
+        TaskStatus::AwaitingVerification
+    );
+    assert_eq!(
+        d_res.next.attempts[&attempt_id].status,
+        AttemptStatus::Completed
+    );
     let cand = &d_res.next.stale_candidates[&attempt_id];
     assert!(matches!(
         cand.reason,
@@ -1066,7 +1112,8 @@ fn submit_verification_pass_rejects_drifted_attempt_with_stale_target() {
     )
     .unwrap()
     .next;
-    let fenced = record_worker_result(&stale, task_id, attempt_id, Some("deadbeef"), Timestamp(11)).next;
+    let fenced =
+        record_worker_result(&stale, task_id, attempt_id, Some("deadbeef"), Timestamp(11)).next;
     let criteria = criteria_hash_for(&fenced.tasks[&task_id].verify);
 
     let err = decide(
@@ -1118,7 +1165,10 @@ fn submit_verification_pass_rejects_drifted_attempt_with_stale_target() {
         Timestamp(13),
     )
     .unwrap();
-    assert_eq!(fail.next.tasks[&task_id].status, TaskStatus::AwaitingVerification);
+    assert_eq!(
+        fail.next.tasks[&task_id].status,
+        TaskStatus::AwaitingVerification
+    );
 }
 
 #[test]
@@ -1135,7 +1185,8 @@ fn assess_reuse_refuses_reuse_unchanged_evidence_for_external_drift() {
     )
     .unwrap()
     .next;
-    let fenced = record_worker_result(&stale, task_id, attempt_id, Some("deadbeef"), Timestamp(11)).next;
+    let fenced =
+        record_worker_result(&stale, task_id, attempt_id, Some("deadbeef"), Timestamp(11)).next;
     let err = decide(
         &fenced,
         &actor_user(),
@@ -1169,7 +1220,8 @@ fn record_drift_reverification_requires_current_world_revision_and_restores_vali
     )
     .unwrap()
     .next;
-    let fenced = record_worker_result(&stale, task_id, attempt_id, Some("deadbeef"), Timestamp(11)).next;
+    let fenced =
+        record_worker_result(&stale, task_id, attempt_id, Some("deadbeef"), Timestamp(11)).next;
 
     // RecordApplyProbe attaches probe summary and emits ApplyProbeRecorded.
     let d_probe = decide(
@@ -1243,10 +1295,15 @@ fn record_drift_reverification_requires_current_world_revision_and_restores_vali
         ReuseDecision::VerifyAgain
     );
     assert_eq!(
-        d_rev.next.stale_candidates[&attempt_id].candidate_commit.as_deref(),
+        d_rev.next.stale_candidates[&attempt_id]
+            .candidate_commit
+            .as_deref(),
         Some("newcommit")
     );
-    assert_eq!(d_rev.next.tasks[&task_id].status, TaskStatus::AwaitingVerification);
+    assert_eq!(
+        d_rev.next.tasks[&task_id].status,
+        TaskStatus::AwaitingVerification
+    );
     let expected_criteria = criteria_hash_for(&d_rev.next.tasks[&task_id].verify);
     assert!(d_rev.events.iter().any(|e| matches!(
         e,
@@ -1292,7 +1349,14 @@ fn record_integration_rejects_stale_candidate_attempts() {
         seed_worker_and_integration(&["src/auth.rs"]);
 
     // Worker completes while valid, passes verification, then integration queues and dispatches.
-    let s1 = record_worker_result(&state, worker_task, worker_attempt, Some("abc"), Timestamp(10)).next;
+    let s1 = record_worker_result(
+        &state,
+        worker_task,
+        worker_attempt,
+        Some("abc"),
+        Timestamp(10),
+    )
+    .next;
     let s2 = decide(
         &s1,
         &actor_verifier(),
@@ -1347,13 +1411,16 @@ fn record_integration_rejects_stale_candidate_attempts() {
 
     // Directly mark worker attempt stale in validity map to simulate drift before promotion.
     let mut s_drifted = s4;
-    s_drifted.attempt_validity.get_mut(&worker_attempt).unwrap().validity =
-        ExecutionValidity::Stale {
-            reason: central_domain::DriftReason::DirectPathOverlap,
-            source: ChangeSource::RepositoryHead,
-            drifted_paths: vec!["src/auth.rs".into()],
-            detected_at_world: WorldRevision(1),
-        };
+    s_drifted
+        .attempt_validity
+        .get_mut(&worker_attempt)
+        .unwrap()
+        .validity = ExecutionValidity::Stale {
+        reason: central_domain::DriftReason::DirectPathOverlap,
+        source: ChangeSource::RepositoryHead,
+        drifted_paths: vec!["src/auth.rs".into()],
+        detected_at_world: WorldRevision(1),
+    };
 
     // Explicit candidate_attempts is rejected with StaleTarget.
     let err_explicit = decide(
@@ -1406,7 +1473,8 @@ fn record_apply_probe_and_reverification_reject_discarded_and_require_completed_
     )
     .unwrap()
     .next;
-    let fenced = record_worker_result(&stale, task_id, attempt_id, Some("deadbeef"), Timestamp(11)).next;
+    let fenced =
+        record_worker_result(&stale, task_id, attempt_id, Some("deadbeef"), Timestamp(11)).next;
 
     // Non-Completed attempt is rejected by RecordDriftReverification.
     let mut not_completed = fenced.clone();
@@ -1544,7 +1612,8 @@ fn record_integration_ignores_superseded_or_discarded_dep_attempt_but_fences_cur
     )
     .unwrap()
     .next;
-    let s_a2_done = record_worker_result(&s_a2_disp, worker_task, a2, Some("new"), Timestamp(14)).next;
+    let s_a2_done =
+        record_worker_result(&s_a2_disp, worker_task, a2, Some("new"), Timestamp(14)).next;
     let s_a2_pass = decide(
         &s_a2_done,
         &actor_verifier(),
@@ -1681,4 +1750,159 @@ fn record_integration_ignores_superseded_or_discarded_dep_attempt_but_fences_cur
         .unwrap_err(),
         DomainError::StaleTarget(_)
     ));
+}
+
+#[test]
+fn record_worker_result_dedups_stale_candidate_recorded_event() {
+    let (state, task_id, attempt_id) = seed_running_worker(&["src/auth.rs"]);
+    let drifted = decide(
+        &state,
+        &actor_sys(),
+        &Command::RecordExternalChange {
+            snapshot: snap(1, "head1"),
+            change: ext_change(1, ChangeSource::RepositoryHead, &["src/auth.rs"]),
+        },
+        Timestamp(7),
+    )
+    .unwrap()
+    .next;
+    let criteria = criteria_hash_for(&drifted.tasks[&task_id].verify);
+    let mut preseeded = drifted.clone();
+    preseeded.stale_candidates.insert(
+        attempt_id,
+        central_domain::StaleCandidate {
+            attempt_id,
+            task_id,
+            bound_plan: preseeded.attempts[&attempt_id].plan_hash.clone(),
+            input_hash: ContentHash::from_hex("in"),
+            candidate_hash: ContentHash::from_hex("cand"),
+            criteria_hash: criteria.clone(),
+            environment: "world:0".to_string(),
+            reuse: ReuseDecision::NeedsAssessment,
+            verified_against: None,
+            reason: StaleReason::ExternalDrift {
+                base_world: WorldRevision(0),
+                detected_at_world: WorldRevision(1),
+                drifted_paths: vec!["src/auth.rs".into()],
+            },
+            candidate_commit: Some("c0".into()),
+            last_probe: None,
+            last_probe_world: None,
+        },
+    );
+    let replay = decide(
+        &preseeded,
+        &actor_worker(),
+        &Command::RecordWorkerResult {
+            attempt: attempt_id,
+            input_hash: ContentHash::from_hex("in"),
+            candidate_hash: ContentHash::from_hex("cand"),
+            criteria_hash: criteria,
+            candidate_commit: Some("c1".into()),
+        },
+        Timestamp(9),
+    )
+    .unwrap();
+    assert_eq!(
+        replay
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::StaleCandidateRecorded { .. }))
+            .count(),
+        0,
+        "recording worker result for an attempt already in stale_candidates must not emit duplicate StaleCandidateRecorded"
+    );
+}
+
+#[test]
+fn settle_attempt_cancellation_guards_covering_attempt_and_dedups_attempt_unknown() {
+    let (state, task_id, attempt_id) = seed_running_worker(&["src/auth.rs"]);
+    let drifted = decide(
+        &state,
+        &actor_sys(),
+        &Command::RecordExternalChange {
+            snapshot: snap(1, "head1"),
+            change: ext_change(1, ChangeSource::RepositoryHead, &["src/auth.rs"]),
+        },
+        Timestamp(7),
+    )
+    .unwrap()
+    .next;
+    let restart_attempt = AttemptId::from_u128(99);
+    let mut with_pending = decide(
+        &drifted,
+        &actor_user(),
+        &Command::RestartStaleAttempt {
+            attempt: attempt_id,
+            new_attempt: restart_attempt,
+            handover_input: "redo".into(),
+            resources: vec!["db:test".into()],
+            max_parallel: 2,
+        },
+        Timestamp(8),
+    )
+    .unwrap()
+    .next;
+    // Simulate a covering attempt already live on the task so pending restart
+    // cannot queue AND must NOT force task.status back to Ready.
+    let mut covering = with_pending.attempts[&attempt_id].clone();
+    covering.id = AttemptId::from_u128(77);
+    covering.status = AttemptStatus::Running;
+    with_pending.attempts.insert(covering.id, covering);
+    with_pending.tasks.get_mut(&task_id).unwrap().status = TaskStatus::Running;
+
+    let settled = decide(
+        &with_pending,
+        &actor_sys(),
+        &Command::SettleAttemptCancellation {
+            attempt: attempt_id,
+            cancelled: true,
+        },
+        Timestamp(9),
+    )
+    .unwrap();
+    assert_eq!(
+        settled.next.tasks[&task_id].status,
+        TaskStatus::Running,
+        "pending-restart Ready fallback must not overwrite task status while a covering attempt exists"
+    );
+
+    // cancelled == false transitions to UnknownOutcome once; a second settle must not emit duplicate AttemptUnknown.
+    let unknown1 = decide(
+        &state,
+        &actor_sys(),
+        &Command::SettleAttemptCancellation {
+            attempt: attempt_id,
+            cancelled: false,
+        },
+        Timestamp(10),
+    )
+    .unwrap();
+    assert_eq!(
+        unknown1
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::AttemptUnknown { .. }))
+            .count(),
+        1
+    );
+    let unknown2 = decide(
+        &unknown1.next,
+        &actor_sys(),
+        &Command::SettleAttemptCancellation {
+            attempt: attempt_id,
+            cancelled: false,
+        },
+        Timestamp(11),
+    )
+    .unwrap();
+    assert_eq!(
+        unknown2
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::AttemptUnknown { .. }))
+            .count(),
+        0,
+        "duplicate SettleAttemptCancellation(false) on UnknownOutcome must not emit duplicate AttemptUnknown"
+    );
 }

@@ -57,6 +57,8 @@ struct SealedEntry {
     worktree: PathBuf,
     tree: String,
     parent: String,
+    #[serde(default)]
+    immutable_commit: bool,
 }
 
 /// One prepared integration waiting for checks and promotion.
@@ -448,6 +450,7 @@ impl WorkspaceManager for GitWorkspaceManager {
                 worktree: worktree.clone(),
                 tree: tree.clone(),
                 parent: parent.clone(),
+                immutable_commit: false,
             },
         );
         self.save_registry()?;
@@ -477,6 +480,17 @@ impl WorkspaceManager for GitWorkspaceManager {
                 "candidate {} does not match its seal; reverify against the current seal",
                 candidate.commit,
             )));
+        }
+        if entry.immutable_commit {
+            let current = self.git.commit_tree(&entry.repo, &candidate.commit).await?;
+            if current != candidate.tree {
+                return Err(AppError::Conflict(format!(
+                    "immutable candidate {} tree mutated under verification; \
+                     the evidence is invalid, never a pass",
+                    candidate.commit,
+                )));
+            }
+            return Ok(());
         }
         let head = self
             .git
@@ -837,6 +851,68 @@ impl WorkspaceManager for GitWorkspaceManager {
 
     async fn seal_live(&self, attempt: AttemptId) -> Result<CandidateRef, AppError> {
         GitWorkspaceManager::seal_live(self, attempt).await
+    }
+
+    async fn seal_existing_commit(
+        &self,
+        attempt: AttemptId,
+        repo_root: &str,
+        commit: &str,
+    ) -> Result<CandidateRef, AppError> {
+        git_observer::validate_git_oid(commit)?;
+        let repo = canonical_root(Path::new(repo_root))?;
+        if let Some(live) = Self::lock(&self.live)?.get(&attempt) {
+            if live.repo != repo {
+                return Err(AppError::Conflict(format!(
+                    "attempt {attempt} live worktree belongs to a different repository"
+                )));
+            }
+        }
+        let resolved = self.git.rev_parse_commit(&repo, commit).await?;
+        if resolved != commit {
+            return Err(AppError::Conflict(format!(
+                "reverified candidate commit {commit} resolved to unexpected object {resolved}"
+            )));
+        }
+        let tree = self.git.commit_tree(&repo, &resolved).await?;
+        let parent = self
+            .git
+            .run(&repo, &["rev-parse", &format!("{resolved}^")])
+            .await?;
+        {
+            let mut sealed = Self::lock(&self.sealed)?;
+            if let Some(existing) = sealed.get(&resolved) {
+                if existing.attempt_id != attempt
+                    || existing.repo != repo
+                    || existing.tree != tree
+                    || existing.parent != parent
+                {
+                    return Err(AppError::Conflict(format!(
+                        "candidate commit {resolved} is already sealed with different metadata"
+                    )));
+                }
+            } else {
+                sealed.insert(
+                    resolved.clone(),
+                    SealedEntry {
+                        attempt_id: attempt,
+                        repo: repo.clone(),
+                        worktree: PathBuf::new(),
+                        tree: tree.clone(),
+                        parent: parent.clone(),
+                        immutable_commit: true,
+                    },
+                );
+                drop(sealed);
+                self.save_registry()?;
+            }
+        }
+        Ok(CandidateRef {
+            attempt_id: attempt,
+            commit: resolved,
+            tree,
+            parent,
+        })
     }
 
     async fn live_workspace_ref(

@@ -30,8 +30,8 @@ use crate::ports::store::UserProfileRecord;
 use central_domain::{
     admission, classify_rejection, failure_for_rejection, Actor, Admission, Attempt, AttemptId,
     AttemptSession, AttemptStatus, ChangeSource, Command, CommandEnvelope, ContentHash,
-    ExternalChange, IntegrationCheck, ProfileId, ResolvedProfile, RetryPolicy, RunId, RunState,
-    Task, TaskId, TaskKind, TaskStatus, Timestamp, WorkRequest, WorkRole, WorldSnapshot,
+    IntegrationCheck, ProfileId, ResolvedProfile, RetryPolicy, RunId, RunState, Task, TaskId,
+    TaskKind, TaskStatus, Timestamp, WorkRequest, WorkRole, WorldRevision, WorldSnapshot,
 };
 
 use crate::contracts::{AppError, DispatchError, DispatchSummary, OpenSession, SendTurn};
@@ -460,12 +460,9 @@ impl Dispatcher {
         };
 
         let base_world = base_commit.map(|head_ref| match state.world_state.as_ref() {
-            Some(existing) => WorldSnapshot {
-                head_ref,
-                ..existing.clone()
-            },
-            None => WorldSnapshot {
-                revision: state.world_revision,
+            Some(existing) if existing.head_ref == head_ref => existing.clone(),
+            _ => WorldSnapshot {
+                revision: WorldRevision(0),
                 source_kind: "worktree_base".to_string(),
                 head_ref,
                 dirty_fingerprint: String::new(),
@@ -653,8 +650,17 @@ impl Dispatcher {
 
         let mut sealed = Vec::with_capacity(latest.len());
         for attempt in latest.values() {
-            match manager.seal_live(*attempt).await {
+            let reverified =
+                crate::validity::has_reverified_external_drift_candidate(&gate_state, *attempt);
+            match crate::validity::resolve_integration_candidate(
+                &gate_state,
+                manager.as_ref(),
+                *attempt,
+            )
+            .await
+            {
                 Ok(candidate) => sealed.push(candidate),
+                Err(err @ AppError::Conflict(_)) if reverified => return Err(err),
                 Err(_) => return Ok(()),
             }
         }
@@ -687,6 +693,7 @@ impl Dispatcher {
                 })
                 .collect::<Vec<_>>()
         };
+        let diff_base = base.clone();
         let report = match manager
             .auto_integrate(AutoIntegrationRequest {
                 run: run_id,
@@ -721,62 +728,29 @@ impl Dispatcher {
             .collect::<Vec<_>>();
         let previous_head = report.receipt.previous_head.clone();
         let new_head = report.receipt.new_head.clone();
-        let committed_state = self
-            .execute_on(
-                run_id,
-                Command::RecordIntegration {
-                    task: task.id,
-                    attempt: attempt_id,
-                    candidate_commit: report.candidate,
-                    previous_head: previous_head.clone(),
-                    new_head: new_head.clone(),
-                    check_evidence: evidence,
-                    candidate_attempts,
-                },
+        self.execute_on(
+            run_id,
+            Command::RecordIntegration {
+                task: task.id,
+                attempt: attempt_id,
+                candidate_commit: report.candidate,
+                previous_head: previous_head.clone(),
+                new_head: new_head.clone(),
+                check_evidence: evidence,
+                candidate_attempts,
+            },
+        )
+        .await?;
+        if let Some(obs) = &self.world_observer {
+            crate::validity::record_sibling_promotion_with_retry(
+                &self.runtime_for(run_id),
+                obs.as_ref(),
+                Path::new(&state.repository),
+                &previous_head,
+                &new_head,
+                &diff_base,
             )
             .await?;
-        if let Some(obs) = &self.world_observer {
-            let repo_path = Path::new(&state.repository);
-            let now = self.clock.now();
-            if let (Ok(observed), Ok(touched_paths)) = (
-                obs.observe_snapshot(repo_path, now).await,
-                obs.diff_paths(
-                    repo_path,
-                    &previous_head,
-                    &new_head,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                )
-                .await,
-            ) {
-                let snapshot = WorldSnapshot {
-                    revision: committed_state.world_revision,
-                    source_kind: "sibling_promotion".to_string(),
-                    head_ref: observed.snapshot.head_ref,
-                    dirty_fingerprint: observed.snapshot.dirty_fingerprint,
-                    dirty_digests: observed.dirty_digests,
-                    observed_at: now,
-                };
-                let change = ExternalChange {
-                    world_revision: committed_state.world_revision,
-                    source: ChangeSource::SiblingPromotion,
-                    from_fingerprint: previous_head,
-                    to_fingerprint: new_head,
-                    touched_paths,
-                    at: now,
-                };
-                let _ = self
-                    .runtime_for(run_id)
-                    .execute(
-                        Actor::system(self.actor.id),
-                        CommandEnvelope {
-                            id: self.ids.next_command_id(),
-                            expected_revision: None,
-                            command: Command::RecordExternalChange { snapshot, change },
-                        },
-                    )
-                    .await;
-            }
         }
         if let Some(flag) = &self.drift_urgent {
             flag.store(true, Ordering::Release);

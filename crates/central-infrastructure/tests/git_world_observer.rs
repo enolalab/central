@@ -232,13 +232,25 @@ async fn diff_paths_handles_commit_rebase_and_reset() {
     assert_ne!(commit_rebased, commit_topic);
 
     let diff_rebase = observer
-        .diff_paths(&repo, &commit_b, &commit_rebased, &empty_dirty, &empty_dirty)
+        .diff_paths(
+            &repo,
+            &commit_b,
+            &commit_rebased,
+            &empty_dirty,
+            &empty_dirty,
+        )
         .await
         .expect("diff B..rebased");
     assert_eq!(diff_rebase, BTreeSet::from(["b.txt".to_string()]));
 
     let diff_a_rebased = observer
-        .diff_paths(&repo, &commit_a, &commit_rebased, &empty_dirty, &empty_dirty)
+        .diff_paths(
+            &repo,
+            &commit_a,
+            &commit_rebased,
+            &empty_dirty,
+            &empty_dirty,
+        )
         .await
         .expect("diff A..rebased");
     assert_eq!(
@@ -314,7 +326,10 @@ async fn probe_clean_apply_returns_clean_and_conflict_without_mutating_main_work
         .await
         .expect("materialize clean candidate");
     assert!(validate_git_oid(&materialized).is_ok());
-    assert_eq!(git(&repo, &["rev-parse", &format!("{materialized}^")]), target);
+    assert_eq!(
+        git(&repo, &["rev-parse", &format!("{materialized}^")]),
+        target
+    );
     assert_eq!(
         git(&repo, &["rev-parse", &format!("{materialized}^{{tree}}")]),
         merged_tree
@@ -403,9 +418,15 @@ async fn observer_never_triggers_git_hooks() {
             std::fs::set_permissions(&hook_path, perms).expect("chmod hook");
         }
     }
-    git(&repo, &["config", "core.hooksPath", &evil_hooks.to_string_lossy()]);
+    git(
+        &repo,
+        &["config", "core.hooksPath", &evil_hooks.to_string_lossy()],
+    );
 
-    let _ = observer.observe_snapshot(&repo, ts()).await.expect("observe");
+    let _ = observer
+        .observe_snapshot(&repo, ts())
+        .await
+        .expect("observe");
     let _ = observer
         .diff_paths(&repo, &base, &target, &BTreeMap::new(), &BTreeMap::new())
         .await
@@ -479,7 +500,13 @@ async fn validate_git_oid_rejects_flag_injection_and_non_hex() {
 
     assert!(matches!(
         observer
-            .diff_paths(&repo, &evil_flag, &valid, &BTreeMap::new(), &BTreeMap::new())
+            .diff_paths(
+                &repo,
+                &evil_flag,
+                &valid,
+                &BTreeMap::new(),
+                &BTreeMap::new()
+            )
             .await,
         Err(AppError::Validation(_))
     ));
@@ -505,7 +532,10 @@ async fn validate_git_oid_rejects_flag_injection_and_non_hex() {
             .await,
         Err(AppError::Validation(_))
     ));
-    assert!(!evil_target.exists(), "flag injection must not write output");
+    assert!(
+        !evil_target.exists(),
+        "flag injection must not write output"
+    );
 }
 
 #[cfg(unix)]
@@ -631,7 +661,13 @@ async fn run_raw_preserves_leading_space_in_porcelain_and_stdout_on_merge_tree_c
     let merge_out = git_client
         .run_raw(
             &repo,
-            &["merge-tree", "--write-tree", &merge_base_arg, &target, &cand],
+            &[
+                "merge-tree",
+                "--write-tree",
+                &merge_base_arg,
+                &target,
+                &cand,
+            ],
         )
         .await
         .expect("run_raw merge-tree");
@@ -778,10 +814,87 @@ async fn remove_temp_worktree_rejects_traversal_non_temp_and_symlinked_base() {
         .await
         .expect("remove real temp wt");
     assert!(!real_wt.exists(), "worktree dir must be removed");
-    assert!(!real_base.exists(), "parent central-drift-wt dir must be removed");
+    assert!(
+        !real_base.exists(),
+        "parent central-drift-wt dir must be removed"
+    );
 
     observer
         .remove_temp_worktree(&repo, &real_wt)
         .await
         .expect("second remove on missing valid temp path is Ok(())");
+}
+
+#[tokio::test]
+async fn seal_existing_commit_registers_reverified_commit_and_disables_gpgsign() {
+    let tmp = TempDir::new("seal-existing-gpgsign");
+    let (_git, observer) = make_observer(tmp.path());
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write_file(&repo, "file.txt", b"base\n");
+    let base = commit_all(&repo, "base");
+
+    let manager = GitWorkspaceManager::open(&tmp.path().join("state")).expect("open manager");
+    let attempt = AttemptId::from_u128(42_002);
+    let snapshot = manager
+        .snapshot(SnapshotRequest {
+            repo_root: repo.to_string_lossy().into_owned(),
+            commit: base.clone(),
+            selected_dirty_paths: Vec::new(),
+        })
+        .await
+        .expect("snapshot");
+    let ws = manager
+        .create(WorkspaceRequest {
+            attempt_id: attempt,
+            input: snapshot,
+        })
+        .await
+        .expect("create worktree");
+    // Live worktree holds an old edit while the materialized commit represents a
+    // clean merge onto the drifted target head.
+    write_file(Path::new(&ws.worktree), "worker.txt", b"worker\n");
+    let _old_sealed = manager.seal(&ws).await.expect("seal old worktree");
+
+    write_file(&repo, "upstream.txt", b"upstream\n");
+    let target = commit_all(&repo, "upstream");
+    let merged_tree = git(&repo, &["rev-parse", &format!("{target}^{{tree}}")]);
+    // Force gpg signing to a nonexistent binary so materialize_clean_candidate
+    // fails unless it explicitly passes `-c commit.gpgsign=false`.
+    git(&repo, &["config", "commit.gpgsign", "true"]);
+    git(&repo, &["config", "gpg.program", "/nonexistent/gpg"]);
+
+    let materialized = observer
+        .materialize_clean_candidate(&repo, &merged_tree, &target)
+        .await
+        .expect("materialize_clean_candidate must pass commit.gpgsign=false");
+
+    let candidate = manager
+        .seal_existing_commit(attempt, &repo.to_string_lossy(), &materialized)
+        .await
+        .expect("seal_existing_commit");
+    assert_eq!(candidate.commit, materialized);
+    assert_eq!(candidate.tree, merged_tree);
+    assert_eq!(candidate.parent, target);
+
+    manager
+        .verify_seal(&candidate)
+        .await
+        .expect("verify_seal must accept immutable materialized commit despite old live worktree");
+
+    // Wrong attempt id conflicts instead of silently reusing metadata.
+    let other_attempt = AttemptId::from_u128(42_003);
+    assert!(matches!(
+        manager
+            .seal_existing_commit(other_attempt, &repo.to_string_lossy(), &materialized)
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+
+    // Missing commit fails loudly.
+    let missing = "0".repeat(40);
+    assert!(manager
+        .seal_existing_commit(attempt, &repo.to_string_lossy(), &missing)
+        .await
+        .is_err());
 }

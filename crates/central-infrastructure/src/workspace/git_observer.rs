@@ -67,8 +67,8 @@ fn parse_porcelain_z(bytes: &[u8]) -> Vec<PorcelainEntry> {
         let status_bytes = &part[..2];
         let status = String::from_utf8_lossy(status_bytes).into_owned();
         let path = String::from_utf8_lossy(&part[3..]).into_owned();
-        let is_rename_or_copy = matches!(status_bytes[0], b'R' | b'C')
-            || matches!(status_bytes[1], b'R' | b'C');
+        let is_rename_or_copy =
+            matches!(status_bytes[0], b'R' | b'C') || matches!(status_bytes[1], b'R' | b'C');
         let orig_path = if is_rename_or_copy {
             parts
                 .next()
@@ -544,6 +544,8 @@ impl WorldObserver for GitWorldObserver {
                     "user.name=central",
                     "-c",
                     "user.email=central@local",
+                    "-c",
+                    "commit.gpgsign=false",
                     "commit-tree",
                     merged_tree,
                     "-p",
@@ -564,7 +566,8 @@ impl WorldObserver for GitWorldObserver {
     ) -> Result<PathBuf, AppError> {
         validate_git_oid(commit)?;
         let canonical_repo = paths::canonical_root(repo_root)?;
-        let base = std::env::temp_dir().join(format!("{TEMP_WORKTREE_PREFIX}{}", uuid::Uuid::new_v4()));
+        let base =
+            std::env::temp_dir().join(format!("{TEMP_WORKTREE_PREFIX}{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&base).map_err(|error| {
             AppError::Storage(format!(
                 "cannot create temporary drift worktree dir: {error}"
@@ -588,9 +591,7 @@ impl WorldObserver for GitWorldObserver {
         worktree: &Path,
     ) -> Result<(), AppError> {
         let reject = || {
-            AppError::Forbidden(
-                "refusing to remove non-temporary drift worktree path".to_string(),
-            )
+            AppError::Forbidden("refusing to remove non-temporary drift worktree path".to_string())
         };
         if worktree
             .components()
@@ -627,9 +628,9 @@ impl WorldObserver for GitWorldObserver {
         if base_meta.file_type().is_symlink() || !base_meta.file_type().is_dir() {
             return Err(reject());
         }
-        let canonical_temp = std::env::temp_dir().canonicalize().map_err(|error| {
-            AppError::Storage(format!("cannot canonicalize temp dir: {error}"))
-        })?;
+        let canonical_temp = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|error| AppError::Storage(format!("cannot canonicalize temp dir: {error}")))?;
         let canonical_base = base.canonicalize().map_err(|error| {
             AppError::Storage(format!(
                 "cannot canonicalize temporary drift worktree dir: {error}"

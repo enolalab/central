@@ -16,9 +16,9 @@ use central_application::ports::{
 };
 use central_domain::{
     Actor, ActorId, Attempt, AttemptId, AttemptStatus, ChangeSource, Command, CommandEnvelope,
-    CommandId, IntentId, Observation, PlanDocumentV1, PlanHash, PlanTaskV1,
-    ResolvedProfile, RunControl, RunId, RunState, Task, TaskId, TaskKind, TaskStatus, Timestamp,
-    VerifySpec, WorldRevision, WorldSnapshot,
+    CommandId, IntentId, Observation, PlanDocumentV1, PlanHash, PlanTaskV1, ResolvedProfile,
+    RunControl, RunId, RunState, Task, TaskId, TaskKind, TaskStatus, Timestamp, VerifySpec,
+    WorldRevision, WorldSnapshot,
 };
 use central_infrastructure::storage::DuckDbStore;
 use central_server::scan::{
@@ -174,7 +174,12 @@ impl WorldObserver for FakeWorldObserver {
             .expect("lock responses")
             .get(repo_root)
             .cloned()
-            .unwrap_or_else(|| Err(AppError::NotFound(format!("no stub for {}", repo_root.display()))))
+            .unwrap_or_else(|| {
+                Err(AppError::NotFound(format!(
+                    "no stub for {}",
+                    repo_root.display()
+                )))
+            })
     }
 
     async fn diff_paths(
@@ -507,7 +512,11 @@ async fn dirty_edit_debounces_2s_before_committing_record_external_change() {
     .await;
     assert_eq!(committed, 0);
     assert_eq!(
-        h.load(run_id).await.world_state.expect("ws").dirty_fingerprint,
+        h.load(run_id)
+            .await
+            .world_state
+            .expect("ws")
+            .dirty_fingerprint,
         "clean"
     );
 
@@ -529,10 +538,7 @@ async fn dirty_edit_debounces_2s_before_committing_record_external_change() {
     assert_eq!(after.recent_external_changes.len(), initial_changes + 1);
     let last_change = after.recent_external_changes.last().expect("drift change");
     assert_eq!(last_change.source, ChangeSource::WorkingTreeDirty);
-    assert_eq!(
-        after.world_state.expect("ws").dirty_fingerprint,
-        "dirty-2"
-    );
+    assert_eq!(after.world_state.expect("ws").dirty_fingerprint, "dirty-2");
     assert!(pending.is_empty(), "pending entry cleared after commit");
 }
 
@@ -691,13 +697,22 @@ async fn multiple_runs_sharing_repo_call_observe_snapshot_once_per_tick() {
     .await;
     assert_eq!(observer.observe_calls(), 1, "one observe per repo per tick");
     assert_eq!(committed, 2, "only live + awaiting runs updated");
-    assert_eq!(h.load(run_live).await.world_state.expect("ws").head_ref, HEAD_B);
+    assert_eq!(
+        h.load(run_live).await.world_state.expect("ws").head_ref,
+        HEAD_B
+    );
     assert_eq!(
         h.load(run_awaiting).await.world_state.expect("ws").head_ref,
         HEAD_B
     );
-    assert_eq!(h.load(run_paused).await.world_state.expect("ws").head_ref, HEAD_A);
-    assert_eq!(h.load(run_idle).await.world_state.expect("ws").head_ref, HEAD_A);
+    assert_eq!(
+        h.load(run_paused).await.world_state.expect("ws").head_ref,
+        HEAD_A
+    );
+    assert_eq!(
+        h.load(run_idle).await.world_state.expect("ws").head_ref,
+        HEAD_A
+    );
 
     // Dirty debounce also commits for BOTH eligible runs in the same tick.
     observer.reset_calls();
@@ -909,10 +924,7 @@ async fn pausing_run_mid_debounce_prunes_pending_dirty_entry() {
     let mut state = h.load(run_id).await;
     let rev = state.revision;
     state.control = RunControl::Paused;
-    h.store
-        .replace_state(&state, rev)
-        .await
-        .expect("pause run");
+    h.store.replace_state(&state, rev).await.expect("pause run");
 
     assert_eq!(
         drift_pass(
@@ -934,7 +946,11 @@ async fn pausing_run_mid_debounce_prunes_pending_dirty_entry() {
         "orphaned pending_dirty entry must be pruned once repo has no eligible runs"
     );
     assert_eq!(
-        next_dirty_delay(&pending, Duration::from_secs(5), t0 + Duration::from_secs(3)),
+        next_dirty_delay(
+            &pending,
+            Duration::from_secs(5),
+            t0 + Duration::from_secs(3)
+        ),
         Duration::from_secs(5)
     );
 }

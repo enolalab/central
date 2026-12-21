@@ -102,6 +102,49 @@ fn scrub_after_marker(text: &str, marker: &str) -> String {
     out
 }
 
+/// Given the index immediately after `=` or `:`, skip horizontal whitespace
+/// and return `(value_start, value_end)` to replace with `[redacted]`.
+/// When the value opens with `"` or `'`, keep the quotes outside the span
+/// and scan until the matching unescaped closing quote or end of line.
+fn scan_value_bounds(bytes: &[u8], mut pos: usize) -> Option<(usize, usize)> {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes[pos], b'"' | b'\'') {
+        let quote = bytes[pos];
+        pos += 1;
+        let start = pos;
+        let mut end = pos;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b == b'\\'
+                && end + 1 < bytes.len()
+                && (bytes[end + 1] == quote || bytes[end + 1] == b'\\')
+            {
+                end += 2;
+                continue;
+            }
+            if b == quote || b == b'\n' || b == b'\r' {
+                break;
+            }
+            end += 1;
+        }
+        return (end > start).then_some((start, end));
+    }
+    let start = pos;
+    let mut end = pos;
+    while end < bytes.len()
+        && !bytes[end].is_ascii_whitespace()
+        && !matches!(bytes[end], b'"' | b'\'' | b',' | b'}')
+    {
+        end += 1;
+    }
+    (end > start).then_some((start, end))
+}
+
 fn scrub_suffixed_env_value(text: &str, suffix: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
@@ -121,25 +164,14 @@ fn scrub_suffixed_env_value(text: &str, suffix: &str) -> String {
             search_from = after_suffix;
             continue;
         }
-        pos += 1;
-        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'"' | b'\'') {
-            pos += 1;
-        }
-        let mut end = pos;
-        while end < bytes.len()
-            && !bytes[end].is_ascii_whitespace()
-            && !matches!(bytes[end], b'"' | b'\'' | b',' | b'}')
-        {
-            end += 1;
-        }
-        if end == pos {
+        let Some((val_start, val_end)) = scan_value_bounds(bytes, pos + 1) else {
             search_from = after_suffix;
             continue;
-        }
-        out.push_str(&text[cursor..pos]);
+        };
+        out.push_str(&text[cursor..val_start]);
         out.push_str("[redacted]");
-        cursor = end;
-        search_from = end;
+        cursor = val_end;
+        search_from = val_end;
     }
     out.push_str(&text[cursor..]);
     out
@@ -162,25 +194,14 @@ fn scrub_key_value(text: &str, key: &str) -> String {
             search_from = start + key.len();
             continue;
         }
-        pos += 1;
-        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'"' | b'\'') {
-            pos += 1;
-        }
-        let mut end = pos;
-        while end < bytes.len()
-            && !bytes[end].is_ascii_whitespace()
-            && !matches!(bytes[end], b'"' | b'\'' | b',' | b'}')
-        {
-            end += 1;
-        }
-        if end == pos {
+        let Some((val_start, val_end)) = scan_value_bounds(bytes, pos + 1) else {
             search_from = start + key.len();
             continue;
-        }
-        out.push_str(&text[cursor..pos]);
+        };
+        out.push_str(&text[cursor..val_start]);
         out.push_str("[redacted]");
-        cursor = end;
-        search_from = end;
+        cursor = val_end;
+        search_from = val_end;
     }
     out.push_str(&text[cursor..]);
     out

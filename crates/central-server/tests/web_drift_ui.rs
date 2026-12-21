@@ -637,12 +637,75 @@ assert.equal(ws.collectDriftIssues(discardedState).length, 0);
 const policyBox = ws.buildDriftPolicySection({ run: { state: actionState } }, ops);
 const checkbox = policyBox.querySelectorAll(el => el.tagName === 'INPUT' && el.type === 'checkbox')[0];
 const numInput = policyBox.querySelectorAll(el => el.tagName === 'INPUT' && el.type === 'number')[0];
+assert.equal(numInput.min, '0');
+assert.equal(numInput.max, '10');
 checkbox.checked = true;
-numInput.value = '4';
+numInput.value = '10';
 await clickButton(findButton(policyBox, 'Lưu chính sách Drift'));
 assert.equal(calls.at(-1).url, '/v1/runs/run-1/drift-policy');
 assert.equal(calls.at(-1).init.method, 'PUT');
-assert.deepEqual(JSON.parse(calls.at(-1).init.body), { auto_cancel_on_stale: true, max_auto_restarts_per_task: 4 });
+assert.deepEqual(JSON.parse(calls.at(-1).init.body), { auto_cancel_on_stale: true, max_auto_restarts_per_task: 10 });
+
+// Default fallback for max_auto_restarts_per_task matches domain default (2),
+// and values above 10 (e.g. 11) are rejected client-side.
+const defaultBanner = ws.buildAutoRestartBanner({ auto_restarts_used: 1, drift_blocked: false }, {});
+assert.ok(defaultBanner.textContent.includes('(1/2)'), 'expected default max 2 in banner: ' + defaultBanner.textContent);
+const defaultPolicyBox = ws.buildDriftPolicySection({ run: { state: baseState({ drift_policy: {} }) } }, ops);
+const defaultNumInput = defaultPolicyBox.querySelectorAll(el => el.tagName === 'INPUT' && el.type === 'number')[0];
+assert.equal(defaultNumInput.value, '2', 'expected default max 2 in policy input');
+defaultNumInput.value = '11';
+let rejectedMsg = '';
+const rejectOps = {
+    ...ops,
+    perform: async fn => {
+        try {
+            await fn();
+        } catch (err) {
+            rejectedMsg = String(err.message || err);
+        }
+    },
+};
+const rejectPolicyBox = ws.buildDriftPolicySection({ run: { state: actionState } }, rejectOps);
+const rejectNumInput = rejectPolicyBox.querySelectorAll(el => el.tagName === 'INPUT' && el.type === 'number')[0];
+rejectNumInput.value = '11';
+await clickButton(findButton(rejectPolicyBox, 'Lưu chính sách Drift'));
+assert.ok(rejectedMsg.includes('0 đến 10'), 'expected 0..10 validation error, got: ' + rejectedMsg);
+
+// Important #4: Completed non-valid attempt on AwaitingVerification task with NO
+// stale_candidates entry is surfaced everywhere and routes to restart-with-handover.
+const postTask = {
+    task_id: 'task-post',
+    objective: 'Post-completion drifted task',
+    status: 'AwaitingVerification',
+    auto_restarts_used: 0,
+    drift_blocked: false,
+};
+const postAttempt = {
+    attempt_id: 'att-post',
+    task_id: 'task-post',
+    status: 'Completed',
+    created_at: 300,
+    validity: 'stale',
+    drifted_paths: ['src/post.rs'],
+    detected_at_world_revision: 5,
+};
+const postState = baseState({ tasks: [postTask], attempts: [postAttempt], stale_candidates: [] });
+const postAction = ws.driftActionFor(postState, new Set());
+assert.ok(postAction, 'post-completion drift must appear in driftActionFor');
+assert.equal(postAction.kind, 'live_stale');
+assert.equal(postAction.postCompletion, true);
+assert.equal(postAction.attempt.attempt_id, 'att-post');
+const postTarget = ws.driftTargetForAttempt(postState, postAttempt, postTask);
+assert.ok(postTarget, 'post-completion drift must appear in driftTargetForAttempt');
+assert.equal(postTarget.postCompletion, true);
+const postIssues = ws.collectDriftIssues(postState);
+assert.equal(postIssues.length, 1, 'post-completion drift must appear in collectDriftIssues');
+assert.equal(postIssues[0].attempt.attempt_id, 'att-post');
+const postModalNodes = ws.renderDriftModalContents({ run: { state: postState } }, postTarget, ops);
+await clickButton(findButton(postModalNodes, 'Chạy lại trên nền mới với handover'));
+assert.equal(calls.at(-1).url, '/v1/runs/run-1/attempts/att-post/restart');
+assert.equal(calls.at(-1).init.method, 'POST');
+assert.deepEqual(JSON.parse(calls.at(-1).init.body), { mode: 'handover' });
 
 console.log('WEB_DRIFT_UI_OK');
 "#;

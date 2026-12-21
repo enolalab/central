@@ -20,7 +20,7 @@ use central_application::ports::{Clock, IdSource};
 use central_application::scheduler::DEFAULT_MAX_PARALLEL;
 use central_application::validity::{
     approved_checks_for_task, build_drift_handover, record_external_change_if_drifted,
-    refresh_attempt_footprint, reverify_stale_candidate,
+    refresh_attempt_footprint, reverify_stale_candidate_with_runner_factory,
 };
 use central_application::Runtime;
 use central_domain::{
@@ -313,6 +313,14 @@ pub async fn put_drift_policy(
     })))
 }
 
+fn attempt_resources(run_state: &RunState, attempt: AttemptId) -> Vec<String> {
+    run_state
+        .resource_claims
+        .iter()
+        .filter_map(|(key, owner)| (*owner == attempt).then(|| key.clone()))
+        .collect()
+}
+
 /// `POST /v1/runs/{id}/attempts/{attempt}/restart`
 pub async fn post_attempt_restart(
     State(state): State<AppState>,
@@ -350,17 +358,7 @@ pub async fn post_attempt_restart(
         }
         RestartMode::Fresh => "Fresh restart on current world requested by operator.".to_string(),
     };
-    let resources = run_state
-        .resource_claims
-        .iter()
-        .filter_map(|(key, owner)| {
-            if *owner == attempt {
-                Some(key.clone())
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
+    let resources = attempt_resources(&run_state, attempt);
     let new_attempt = state.ids.next_attempt_id();
     let receipt = runtime_for(&state, run_id)
         .execute(
@@ -431,7 +429,7 @@ pub async fn post_stale_reverify(
         .map(|cand| approved_checks_for_task(&run_state, cand.task_id))
         .unwrap_or_default();
     let has_runnable_checks = !approved_checks.is_empty();
-    let check_runner = if has_runnable_checks {
+    let runner_factory = if has_runnable_checks {
         let active_plan = run_state.active_plan.clone().ok_or_else(|| {
             error_response(
                 StatusCode::CONFLICT,
@@ -439,27 +437,28 @@ pub async fn post_stale_reverify(
                 "run has no active plan for drift reverification",
             )
         })?;
-        let approved = approved_checks
+        let approved: Vec<ApprovedCommand> = approved_checks
             .into_iter()
             .map(|c| ApprovedCommand {
                 program: c.program,
                 args: c.args,
             })
             .collect();
-        let runner = SupervisedCheckRunner::new(active_plan, approved, std::env::temp_dir())
-            .map_err(app_error_response)?;
-        Some(runner)
+        Some(move |worktree: &Path| {
+            SupervisedCheckRunner::new(active_plan, approved, worktree.to_path_buf())
+        })
     } else {
         None
     };
 
-    let runner_ref = check_runner
-        .as_ref()
-        .map(|r| r as &dyn central_application::ports::checks::CheckRunner);
-    let (probe, reverified, receipt) =
-        reverify_stale_candidate(&runtime_for(&state, run_id), observer, runner_ref, attempt)
-            .await
-            .map_err(app_error_response)?;
+    let (probe, reverified, receipt) = reverify_stale_candidate_with_runner_factory(
+        &runtime_for(&state, run_id),
+        observer,
+        runner_factory,
+        attempt,
+    )
+    .await
+    .map_err(app_error_response)?;
     let probe = sanitize_probe(probe);
     state.scan_notify.notify_one();
     Ok(Json(serde_json::json!({
@@ -580,7 +579,7 @@ pub async fn post_stale_repair(
                     task: task_id,
                     predecessor: attempt,
                     input: handover_input,
-                    resources: Vec::new(),
+                    resources: attempt_resources(&after_assess, attempt),
                     max_parallel: DEFAULT_MAX_PARALLEL,
                 },
             },

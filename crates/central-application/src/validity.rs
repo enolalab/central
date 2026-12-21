@@ -1,6 +1,6 @@
 //! Application orchestration helpers for execution validity and external drift.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use central_domain::{
     Actor, ApplyProbeSummary, AttemptId, ChangeSource, Command, CommandEnvelope, CommandId,
@@ -12,7 +12,7 @@ use crate::contracts::{command_payload_hash, AppError, Receipt};
 use crate::handover::WorkerResultV1;
 use crate::ports::checks::{CheckRequest, CheckRunner};
 use crate::ports::drift::{ApplyProbe, ObservedWorld, WorldObserver};
-use crate::ports::workspace::{WorkspaceManager, WorkspaceRef};
+use crate::ports::workspace::{CandidateRef, WorkspaceManager, WorkspaceRef};
 use crate::redaction::{is_sensitive_path, redact_text};
 use crate::verification::{self, SealedCandidate};
 use crate::Runtime;
@@ -55,6 +55,70 @@ pub(crate) fn latest_task_seal_from_events(
     sealed
 }
 
+fn head_covered_in_changes(state: &RunState, base_head: &str) -> bool {
+    let prefix = format!("{base_head}:");
+    state
+        .recent_external_changes
+        .iter()
+        .any(|ch| ch.from_fingerprint.starts_with(&prefix))
+}
+
+/// Returns `true` when `attempt_id` has a reverified external-drift candidate
+/// bound to an explicit `candidate_commit` whose validity is currently `Valid`.
+pub fn has_reverified_external_drift_candidate(state: &RunState, attempt_id: AttemptId) -> bool {
+    let Some(cand) = state.stale_candidates.get(&attempt_id) else {
+        return false;
+    };
+    matches!(cand.reason, StaleReason::ExternalDrift { .. })
+        && cand.reuse == ReuseDecision::VerifyAgain
+        && cand.candidate_commit.is_some()
+        && state
+            .attempt_validity
+            .get(&attempt_id)
+            .is_some_and(|v| v.validity.is_valid())
+}
+
+/// Resolve the exact [`CandidateRef`] to integrate for `attempt_id`.
+///
+/// When `attempt_id` has a reverified `StaleCandidate(ExternalDrift)` with
+/// `ReuseDecision::VerifyAgain`, `candidate_commit == Some(sha)`, and `Valid`
+/// execution validity, materialize and verify that exact commit instead of
+/// blindly calling `seal_live(attempt_id)` on the old un-rebased worktree.
+/// Fails with `AppError::Conflict` if that commit cannot be materialized or
+/// verified.
+pub async fn resolve_integration_candidate(
+    state: &RunState,
+    workspace: &dyn WorkspaceManager,
+    attempt_id: AttemptId,
+) -> Result<CandidateRef, AppError> {
+    if has_reverified_external_drift_candidate(state, attempt_id) {
+        let commit = state.stale_candidates[&attempt_id]
+            .candidate_commit
+            .as_deref()
+            .unwrap_or("");
+        if commit.trim().is_empty() {
+            return Err(AppError::Conflict(format!(
+                "reverified candidate for attempt {attempt_id} has an empty candidate_commit; refusing to fall back to old worktree"
+            )));
+        }
+        let candidate = workspace
+            .seal_existing_commit(attempt_id, &state.repository, commit)
+            .await
+            .map_err(|err| {
+                AppError::Conflict(format!(
+                    "cannot materialize reverified candidate commit {commit} for attempt {attempt_id}: {err}"
+                ))
+            })?;
+        workspace.verify_seal(&candidate).await.map_err(|err| {
+            AppError::Conflict(format!(
+                "cannot verify reverified candidate commit {commit} for attempt {attempt_id}: {err}"
+            ))
+        })?;
+        return Ok(candidate);
+    }
+    workspace.seal_live(attempt_id).await
+}
+
 /// Fail closed with `AppError::Conflict` (`code() == "stale_target"`) if any
 /// candidate attempt has non-valid execution validity (re-evaluating against
 /// live `recent_external_changes` so post-`Succeeded` pre-integration drift is
@@ -75,6 +139,20 @@ pub fn pre_promotion_validity_gate(
                 return Err(AppError::Conflict(format!(
                     "stale target: candidate attempt {attempt} is {evaluated:?} due to external drift; integration refused"
                 )));
+            }
+            if val_rec.base_world.revision == WorldRevision(0) {
+                if let Some(world) = state.world_state.as_ref() {
+                    if !val_rec.base_world.head_ref.is_empty()
+                        && !world.head_ref.is_empty()
+                        && val_rec.base_world.head_ref != world.head_ref
+                        && !head_covered_in_changes(state, &val_rec.base_world.head_ref)
+                    {
+                        return Err(AppError::Conflict(format!(
+                            "stale target: candidate attempt {attempt} has lagging base {} vs current head {} with unrecorded drift; integration refused",
+                            val_rec.base_world.head_ref, world.head_ref
+                        )));
+                    }
+                }
             }
         }
     }
@@ -141,29 +219,84 @@ pub async fn record_external_change_if_drifted(
                 if prev.head_ref == observed.snapshot.head_ref
                     && prev.dirty_fingerprint == observed.snapshot.dirty_fingerprint
                 {
-                    return Ok(None);
-                }
-                let touched = observer
-                    .diff_paths(
-                        repo_root,
-                        &prev.head_ref,
-                        &observed.snapshot.head_ref,
-                        &prev.dirty_digests,
-                        &observed.dirty_digests,
+                    let lagging_head = state
+                        .attempt_validity
+                        .values()
+                        .find(|rec| {
+                            rec.base_world.revision == WorldRevision(0)
+                                && !rec.base_world.head_ref.is_empty()
+                                && rec.base_world.head_ref != observed.snapshot.head_ref
+                                && !head_covered_in_changes(&state, &rec.base_world.head_ref)
+                        })
+                        .map(|rec| rec.base_world.head_ref.clone());
+                    let Some(base_head) = lagging_head else {
+                        return Ok(None);
+                    };
+                    let empty_dirty = std::collections::BTreeMap::new();
+                    let touched = observer
+                        .diff_paths(
+                            repo_root,
+                            &base_head,
+                            &observed.snapshot.head_ref,
+                            &empty_dirty,
+                            &observed.dirty_digests,
+                        )
+                        .await?;
+                    (
+                        format!("{base_head}:"),
+                        ChangeSource::RepositoryHead,
+                        touched,
                     )
-                    .await?;
-                let eff_source = if source == ChangeSource::WorkingTreeDirty
-                    && prev.head_ref != observed.snapshot.head_ref
-                {
-                    ChangeSource::RepositoryHead
                 } else {
-                    source.clone()
-                };
-                (
-                    format!("{}:{}", prev.head_ref, prev.dirty_fingerprint),
-                    eff_source,
-                    touched,
-                )
+                    let mut touched = observer
+                        .diff_paths(
+                            repo_root,
+                            &prev.head_ref,
+                            &observed.snapshot.head_ref,
+                            &prev.dirty_digests,
+                            &observed.dirty_digests,
+                        )
+                        .await?;
+                    let mut eff_source = if source == ChangeSource::WorkingTreeDirty
+                        && prev.head_ref != observed.snapshot.head_ref
+                    {
+                        ChangeSource::RepositoryHead
+                    } else {
+                        source.clone()
+                    };
+                    let empty_dirty = std::collections::BTreeMap::new();
+                    let lagging_heads: std::collections::BTreeSet<&str> = state
+                        .attempt_validity
+                        .values()
+                        .filter(|rec| {
+                            rec.base_world.revision == WorldRevision(0)
+                                && !rec.base_world.head_ref.is_empty()
+                                && rec.base_world.head_ref != observed.snapshot.head_ref
+                                && !head_covered_in_changes(&state, &rec.base_world.head_ref)
+                        })
+                        .map(|rec| rec.base_world.head_ref.as_str())
+                        .collect();
+                    for base_head in lagging_heads {
+                        let extra = observer
+                            .diff_paths(
+                                repo_root,
+                                base_head,
+                                &observed.snapshot.head_ref,
+                                &empty_dirty,
+                                &observed.dirty_digests,
+                            )
+                            .await?;
+                        touched.extend(extra);
+                        if eff_source == ChangeSource::WorkingTreeDirty {
+                            eff_source = ChangeSource::RepositoryHead;
+                        }
+                    }
+                    (
+                        format!("{}:{}", prev.head_ref, prev.dirty_fingerprint),
+                        eff_source,
+                        touched,
+                    )
+                }
             }
         };
         let now = runtime.clock().now();
@@ -207,6 +340,94 @@ pub async fn record_external_change_if_drifted(
                         ))
                     })?;
                 return Ok(Some(updated.world_revision));
+            }
+            Err(err)
+                if err.code() == "stale_revision" && attempt_idx + 1 < MAX_DRIFT_CAS_RETRIES =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("bounded retry loop always returns on final attempt")
+}
+
+/// Observe the repository after a successful `auto_integrate` promotion and
+/// commit `Command::RecordExternalChange` with `ChangeSource::SiblingPromotion`
+/// and the promoted commit's changed paths, retrying `stale_revision` up to
+/// [`MAX_DRIFT_CAS_RETRIES`]. Never swallows errors.
+pub async fn record_sibling_promotion_with_retry(
+    runtime: &Runtime,
+    observer: &dyn WorldObserver,
+    repo_root: &Path,
+    previous_head: &str,
+    new_head: &str,
+    fallback_base: &str,
+) -> Result<WorldRevision, AppError> {
+    let observed = observer
+        .observe_snapshot(repo_root, runtime.clock().now())
+        .await?;
+    let diff_from = if previous_head.trim().is_empty() {
+        fallback_base
+    } else {
+        previous_head
+    };
+    let touched_paths = observer
+        .diff_paths(
+            repo_root,
+            diff_from,
+            new_head,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+        )
+        .await?;
+    for attempt_idx in 0..MAX_DRIFT_CAS_RETRIES {
+        let Some(state) = runtime.store().load(runtime.run_id()).await? else {
+            return Err(AppError::NotFound(format!(
+                "run {} not found",
+                runtime.run_id()
+            )));
+        };
+        let now = runtime.clock().now();
+        let snapshot = WorldSnapshot {
+            revision: state.world_revision,
+            source_kind: "sibling_promotion".to_string(),
+            head_ref: observed.snapshot.head_ref.clone(),
+            dirty_fingerprint: observed.snapshot.dirty_fingerprint.clone(),
+            dirty_digests: observed.dirty_digests.clone(),
+            observed_at: now,
+        };
+        let change = ExternalChange {
+            world_revision: state.world_revision,
+            source: ChangeSource::SiblingPromotion,
+            from_fingerprint: previous_head.to_string(),
+            to_fingerprint: new_head.to_string(),
+            touched_paths: touched_paths.clone(),
+            at: now,
+        };
+        match runtime
+            .execute(
+                Actor::system(runtime.system_actor_id()),
+                CommandEnvelope {
+                    id: runtime.ids().next_command_id(),
+                    expected_revision: None,
+                    command: Command::RecordExternalChange { snapshot, change },
+                },
+            )
+            .await
+        {
+            Ok(_) => {
+                let updated = runtime
+                    .store()
+                    .load(runtime.run_id())
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::NotFound(format!(
+                            "run {} vanished after sibling promotion commit",
+                            runtime.run_id()
+                        ))
+                    })?;
+                return Ok(updated.world_revision);
             }
             Err(err)
                 if err.code() == "stale_revision" && attempt_idx + 1 < MAX_DRIFT_CAS_RETRIES =>
@@ -540,6 +761,75 @@ pub fn task_has_runnable_checks(state: &RunState, task_id: TaskId) -> bool {
     !approved_checks_for_task(state, task_id).is_empty()
 }
 
+struct TempWorktreeGuard {
+    worktree: PathBuf,
+    armed: bool,
+}
+
+impl TempWorktreeGuard {
+    fn new(worktree: PathBuf) -> Self {
+        Self {
+            worktree,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempWorktreeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Best-effort cleanup if the reverify future is dropped/cancelled
+        // before the awaited `observer.remove_temp_worktree` completes.
+        let wt = &self.worktree;
+        let Some(base) = wt.parent() else {
+            return;
+        };
+        let wt_name = wt.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let base_name = base.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let Some(uuid_suffix) = base_name.strip_prefix("central-drift-wt-") else {
+            return;
+        };
+        let is_uuid = uuid_suffix.len() == 36
+            && uuid_suffix.bytes().enumerate().all(|(idx, b)| {
+                if matches!(idx, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            });
+        if wt_name != "wt" || !is_uuid {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(base) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return;
+        }
+        if let (Ok(canon_temp), Ok(canon_base)) =
+            (std::env::temp_dir().canonicalize(), base.canonicalize())
+        {
+            if canon_base.parent() == Some(canon_temp.as_path()) {
+                let _ = std::fs::remove_dir_all(&canon_base);
+            }
+        }
+    }
+}
+
+type CheckRunnerFactory<'a> =
+    Box<dyn FnOnce(&Path) -> Result<Box<dyn CheckRunner>, AppError> + Send + 'a>;
+
+enum ReverifyRunner<'a> {
+    Borrowed(&'a dyn CheckRunner),
+    Factory(CheckRunnerFactory<'a>),
+}
+
 /// Re-probe and (on clean apply) re-verify a drifted stale candidate against the
 /// latest world revision without calling `auto_integrate` or moving `good_ref`.
 ///
@@ -550,6 +840,43 @@ pub async fn reverify_stale_candidate(
     runtime: &Runtime,
     observer: &dyn WorldObserver,
     check_runner: Option<&dyn CheckRunner>,
+    attempt_id: AttemptId,
+) -> Result<(ApplyProbeSummary, bool, Receipt), AppError> {
+    reverify_stale_candidate_inner(
+        runtime,
+        observer,
+        check_runner.map(ReverifyRunner::Borrowed),
+        attempt_id,
+    )
+    .await
+}
+
+/// Same as [`reverify_stale_candidate`], except the check runner is constructed
+/// lazily from the freshly created isolated temporary detached worktree path so
+/// `SupervisedCheckRunner`'s `work_root` stays scoped strictly to that single
+/// worktree.
+pub async fn reverify_stale_candidate_with_runner_factory<F, R>(
+    runtime: &Runtime,
+    observer: &dyn WorldObserver,
+    make_runner: Option<F>,
+    attempt_id: AttemptId,
+) -> Result<(ApplyProbeSummary, bool, Receipt), AppError>
+where
+    F: FnOnce(&Path) -> Result<R, AppError> + Send,
+    R: CheckRunner + 'static,
+{
+    let source = make_runner.map(|factory| {
+        ReverifyRunner::Factory(Box::new(move |wt| {
+            factory(wt).map(|runner| Box::new(runner) as Box<dyn CheckRunner>)
+        }))
+    });
+    reverify_stale_candidate_inner(runtime, observer, source, attempt_id).await
+}
+
+async fn reverify_stale_candidate_inner(
+    runtime: &Runtime,
+    observer: &dyn WorldObserver,
+    runner_source: Option<ReverifyRunner<'_>>,
     attempt_id: AttemptId,
 ) -> Result<(ApplyProbeSummary, bool, Receipt), AppError> {
     let initial = runtime
@@ -642,7 +969,7 @@ pub async fn reverify_stale_candidate(
     let check_ctx = if checks.is_empty() {
         None
     } else {
-        let Some(runner) = check_runner else {
+        let Some(source) = runner_source else {
             return Err(AppError::Capability(
                 "check runner required to reverify task with approved integration checks"
                     .to_string(),
@@ -651,7 +978,7 @@ pub async fn reverify_stale_candidate(
         let active_plan = state.active_plan.clone().ok_or_else(|| {
             AppError::Conflict("run has no active plan for drift reverification".to_string())
         })?;
-        Some((runner, active_plan))
+        Some((source, active_plan))
     };
     let materialized_commit = observer
         .materialize_clean_candidate(Path::new(&state.repository), &merged_tree, target_head)
@@ -659,10 +986,27 @@ pub async fn reverify_stale_candidate(
 
     let check_evidence = match check_ctx {
         None => vec![format!("re-sealed:{merged_tree}")],
-        Some((runner, active_plan)) => {
+        Some((source, active_plan)) => {
+            let repo_path = Path::new(&state.repository);
             let temp_wt = observer
-                .create_temp_detached_worktree(Path::new(&state.repository), &materialized_commit)
+                .create_temp_detached_worktree(repo_path, &materialized_commit)
                 .await?;
+            let mut wt_guard = TempWorktreeGuard::new(temp_wt.clone());
+            let built_runner = match source {
+                ReverifyRunner::Borrowed(r) => Err(r),
+                ReverifyRunner::Factory(factory) => match factory(&temp_wt) {
+                    Ok(owned) => Ok(owned),
+                    Err(err) => {
+                        let _ = observer.remove_temp_worktree(repo_path, &temp_wt).await;
+                        wt_guard.disarm();
+                        return Err(err);
+                    }
+                },
+            };
+            let runner: &dyn CheckRunner = match &built_runner {
+                Ok(owned) => owned.as_ref(),
+                Err(borrowed) => *borrowed,
+            };
             let cwd = temp_wt.to_string_lossy().into_owned();
             let mut evidence = Vec::with_capacity(checks.len());
             let mut all_passed = true;
@@ -695,9 +1039,8 @@ pub async fn reverify_stale_candidate(
                     }
                 }
             }
-            let _ = observer
-                .remove_temp_worktree(Path::new(&state.repository), &temp_wt)
-                .await;
+            let _ = observer.remove_temp_worktree(repo_path, &temp_wt).await;
+            wt_guard.disarm();
             if !all_passed {
                 return Ok((probe_summary, false, probe_receipt));
             }

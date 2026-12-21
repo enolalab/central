@@ -25,7 +25,8 @@ use axum::Json;
 use central_application::ports::workspace::WorkspaceManager;
 use central_application::ports::{Clock, IdSource};
 use central_application::validity::{
-    pre_promotion_validity_gate, record_external_change_if_drifted, refresh_attempt_footprint,
+    pre_promotion_validity_gate, record_external_change_if_drifted,
+    record_sibling_promotion_with_retry, refresh_attempt_footprint, resolve_integration_candidate,
 };
 use central_application::Runtime;
 use central_domain::{AttemptId, ChangeSource, PlanHash, RunId};
@@ -216,16 +217,15 @@ pub async fn post_integration_run(
             })
             .collect::<Vec<_>>()
     };
+    let candidate = resolve_integration_candidate(&run_state, state.workspace.as_ref(), attempt)
+        .await
+        .map_err(app_error_response)?;
     let report = state
         .workspace
         .auto_integrate(
             central_application::ports::workspace::AutoIntegrationRequest {
                 run: run_id,
-                candidates: vec![state
-                    .workspace
-                    .seal_live(attempt)
-                    .await
-                    .map_err(app_error_response)?],
+                candidates: vec![candidate],
                 base: body.base.clone(),
                 ref_name: body.ref_name.clone(),
                 expected_parent: Some(body.expected_parent.clone()),
@@ -237,6 +237,30 @@ pub async fn post_integration_run(
         )
         .await
         .map_err(app_error_response)?;
+    if let Some(observer) = super::results::observer_for_run(&state, run_id)
+        .await
+        .map_err(app_error_response)?
+    {
+        let runtime = Runtime::new(
+            Arc::clone(&state.store),
+            Arc::clone(&state.clock) as Arc<dyn Clock>,
+            Arc::clone(&state.ids) as Arc<dyn IdSource>,
+            Arc::clone(&state.agent),
+            run_id,
+        )
+        .with_secrets(Arc::clone(&state.secrets))
+        .with_system_actor(state.actor.id);
+        record_sibling_promotion_with_retry(
+            &runtime,
+            observer,
+            Path::new(&run_state.repository),
+            &report.receipt.previous_head,
+            &report.receipt.new_head,
+            &body.base,
+        )
+        .await
+        .map_err(app_error_response)?;
+    }
     state.drift_urgent.store(true, Ordering::Release);
     state.scan_notify.notify_one();
 

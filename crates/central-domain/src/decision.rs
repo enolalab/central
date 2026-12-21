@@ -1715,9 +1715,11 @@ fn settle_attempt_cancellation(
                     }
                     next.auto_restarts_used.insert(task_id, 0);
                     next.drift_blocked_tasks.remove(&task_id);
-                    if let Some(task) = next.tasks.get_mut(&task_id) {
-                        if !matches!(task.status, TaskStatus::Succeeded | TaskStatus::Cancelled) {
-                            task.status = TaskStatus::Ready;
+                    if covering_attempt(&next, task_id).is_none() {
+                        if let Some(task) = next.tasks.get_mut(&task_id) {
+                            if !matches!(task.status, TaskStatus::Succeeded | TaskStatus::Cancelled) {
+                                task.status = TaskStatus::Ready;
+                            }
                         }
                     }
                     let drifted_paths = next
@@ -1787,12 +1789,14 @@ fn settle_attempt_cancellation(
             rec.status = AttemptStatus::UnknownOutcome;
         }
         next.pending_stale_restarts.remove(&attempt);
-        events.push(Event::AttemptUnknown {
-            run_id: next.id,
-            attempt_id: attempt,
-            by: actor.id,
-            at: now,
-        });
+        if prev_status != AttemptStatus::UnknownOutcome {
+            events.push(Event::AttemptUnknown {
+                run_id: next.id,
+                attempt_id: attempt,
+                by: actor.id,
+                at: now,
+            });
+        }
     } else {
         next.pending_stale_restarts.remove(&attempt);
     }
@@ -2213,36 +2217,42 @@ fn record_worker_result(
             ExecutionValidity::Valid => (base_world, Vec::new()),
         };
         let bound_plan = next.attempts[&attempt].plan_hash.clone();
+        let mut inserted_stale = false;
         next.stale_candidates
             .entry(attempt)
-            .or_insert_with(|| StaleCandidate {
-                attempt_id: attempt,
-                task_id,
-                bound_plan: bound_plan.clone(),
-                input_hash: input_hash.clone(),
-                candidate_hash: candidate_hash.clone(),
-                criteria_hash: criteria_hash.clone(),
-                environment: format!("world:{}", base_world.0),
-                reuse: ReuseDecision::NeedsAssessment,
-                verified_against: None,
-                reason: StaleReason::ExternalDrift {
-                    base_world,
-                    detected_at_world,
-                    drifted_paths,
-                },
-                candidate_commit: candidate_commit.map(str::to_string),
-                last_probe: None,
-                last_probe_world: None,
+            .or_insert_with(|| {
+                inserted_stale = true;
+                StaleCandidate {
+                    attempt_id: attempt,
+                    task_id,
+                    bound_plan: bound_plan.clone(),
+                    input_hash: input_hash.clone(),
+                    candidate_hash: candidate_hash.clone(),
+                    criteria_hash: criteria_hash.clone(),
+                    environment: format!("world:{}", base_world.0),
+                    reuse: ReuseDecision::NeedsAssessment,
+                    verified_against: None,
+                    reason: StaleReason::ExternalDrift {
+                        base_world,
+                        detected_at_world,
+                        drifted_paths,
+                    },
+                    candidate_commit: candidate_commit.map(str::to_string),
+                    last_probe: None,
+                    last_probe_world: None,
+                }
             });
-        events.push(Event::StaleCandidateRecorded {
-            run_id: next.id,
-            attempt_id: attempt,
-            task: task_id,
-            bound_plan,
-            candidate: candidate_hash.clone(),
-            by: actor.id,
-            at: now,
-        });
+        if inserted_stale {
+            events.push(Event::StaleCandidateRecorded {
+                run_id: next.id,
+                attempt_id: attempt,
+                task: task_id,
+                bound_plan,
+                candidate: candidate_hash.clone(),
+                by: actor.id,
+                at: now,
+            });
+        }
     }
     Ok(finish(next, events, Vec::new()))
 }
