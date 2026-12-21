@@ -55,17 +55,24 @@ pub(crate) fn latest_task_seal_from_events(
 }
 
 /// Fail closed with `AppError::Conflict` (`code() == "stale_target"`) if any
-/// candidate attempt has non-valid execution validity.
+/// candidate attempt has non-valid execution validity (re-evaluating against
+/// live `recent_external_changes` so post-`Succeeded` pre-integration drift is
+/// caught even when the cached validity record is still `Valid`).
 pub fn pre_promotion_validity_gate(
     state: &RunState,
     candidate_attempts: &[AttemptId],
 ) -> Result<(), AppError> {
     for attempt in candidate_attempts {
         if let Some(val_rec) = state.attempt_validity.get(attempt) {
-            if !val_rec.validity.is_valid() {
+            let evaluated = central_domain::reevaluate_with_footprint(
+                val_rec,
+                &state.recent_external_changes,
+                state.oldest_retained_world_revision,
+                &state.drift_policy,
+            );
+            if !evaluated.is_valid() {
                 return Err(AppError::Conflict(format!(
-                    "stale target: candidate attempt {attempt} is {:?} due to external drift; integration refused",
-                    val_rec.validity
+                    "stale target: candidate attempt {attempt} is {evaluated:?} due to external drift; integration refused"
                 )));
             }
         }
@@ -476,12 +483,8 @@ pub async fn reverify_stale_candidate(
     };
 
     let checks = approved_checks_for_task(&state, cand.task_id);
-    let materialized_commit = observer
-        .materialize_clean_candidate(Path::new(&state.repository), &merged_tree, target_head)
-        .await?;
-
-    let check_evidence = if checks.is_empty() {
-        vec![format!("re-sealed:{merged_tree}")]
+    let check_ctx = if checks.is_empty() {
+        None
     } else {
         let Some(runner) = check_runner else {
             return Err(AppError::Capability(
@@ -492,6 +495,15 @@ pub async fn reverify_stale_candidate(
         let active_plan = state.active_plan.clone().ok_or_else(|| {
             AppError::Conflict("run has no active plan for drift reverification".to_string())
         })?;
+        Some((runner, active_plan))
+    };
+    let materialized_commit = observer
+        .materialize_clean_candidate(Path::new(&state.repository), &merged_tree, target_head)
+        .await?;
+
+    let check_evidence = match check_ctx {
+        None => vec![format!("re-sealed:{merged_tree}")],
+        Some((runner, active_plan)) => {
         let temp_wt = observer
             .create_temp_detached_worktree(Path::new(&state.repository), &materialized_commit)
             .await?;
@@ -534,6 +546,7 @@ pub async fn reverify_stale_candidate(
             return Ok((probe_summary, false, probe_receipt));
         }
         evidence
+        }
     };
 
     let reverified_receipt = runtime
@@ -605,6 +618,87 @@ pub fn build_drift_handover(
     truncate_utf8(&scrubbed, MAX_DRIFT_HANDOVER_BYTES)
 }
 
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).trim();
+    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    };
+    unquoted
+        .strip_prefix("a/")
+        .or_else(|| unquoted.strip_prefix("b/"))
+        .unwrap_or(&unquoted)
+        .to_string()
+}
+
+fn split_git_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = input.trim_end_matches(&['\r', '\n'][..]).chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut token = String::new();
+        if ch == '"' {
+            token.push(chars.next().expect("peeked quote"));
+            while let Some(c) = chars.next() {
+                token.push(c);
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        token.push(escaped);
+                    }
+                } else if c == '"' {
+                    break;
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                token.push(chars.next().expect("peeked char"));
+            }
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
+fn header_path_from_line(line: &str) -> Option<String> {
+    let rest = line
+        .strip_prefix("--- ")
+        .or_else(|| line.strip_prefix("+++ "))
+        .or_else(|| line.strip_prefix("rename from "))
+        .or_else(|| line.strip_prefix("rename to "))?;
+    let trimmed = rest.trim_end_matches(&['\r', '\n'][..]).trim();
+    if trimmed == "/dev/null" || trimmed.is_empty() {
+        return None;
+    }
+    Some(unquote_git_path(trimmed))
+}
+
 fn filter_sensitive_diff(diff: &str) -> String {
     let mut out = String::with_capacity(diff.len());
     let mut current_header = String::new();
@@ -624,8 +718,8 @@ fn filter_sensitive_diff(diff: &str) -> String {
     };
 
     for line in diff.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
-            if in_section {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if in_section || !current_header.is_empty() || !current_body.is_empty() {
                 flush(&mut out, &current_header, &current_body, &current_paths);
                 current_header.clear();
                 current_body.clear();
@@ -633,32 +727,25 @@ fn filter_sensitive_diff(diff: &str) -> String {
             }
             in_section = true;
             current_header.push_str(line);
-            for token in line
-                .trim_end_matches(&['\r', '\n'][..])
-                .split_whitespace()
-                .skip(2)
-            {
-                let stripped = token
-                    .strip_prefix("a/")
-                    .or_else(|| token.strip_prefix("b/"))
-                    .unwrap_or(token);
-                current_paths.push(stripped.to_string());
+            for token in split_git_tokens(rest) {
+                current_paths.push(unquote_git_path(&token));
             }
             continue;
         }
-        if !in_section {
-            if let Some(rest) = line.strip_prefix("--- ").or_else(|| line.strip_prefix("+++ ")) {
-                let p = rest.trim_end_matches(&['\r', '\n'][..]).trim();
-                if p != "/dev/null" {
-                    let stripped = p
-                        .strip_prefix("a/")
-                        .or_else(|| p.strip_prefix("b/"))
-                        .unwrap_or(p);
-                    current_paths.push(stripped.to_string());
-                }
+        if let Some(path) = header_path_from_line(line) {
+            current_paths.push(path);
+            if !in_section {
                 current_header.push_str(line);
                 continue;
             }
+        } else if !in_section
+            && (line.starts_with("--- ")
+                || line.starts_with("+++ ")
+                || line.starts_with("rename from ")
+                || line.starts_with("rename to "))
+        {
+            current_header.push_str(line);
+            continue;
         }
         current_body.push_str(line);
     }

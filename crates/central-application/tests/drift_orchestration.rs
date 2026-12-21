@@ -1956,3 +1956,331 @@ async fn dispatcher_integration_gate_and_sibling_promotion_and_start_dispatch_an
     assert_eq!(err.code(), "stale_target");
     assert_eq!(ws.auto_calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn sensitive_diff_withholds_quoted_and_renamed_paths_and_preserves_benign_cert() {
+    let benign_and_private = "\
+-----BEGIN CERTIFICATE-----
+MIICertBodyPreserved123
+-----END CERTIFICATE-----
+-----BEGIN RSA PRIVATE KEY-----
+MIIPrivateKeyBodyHidden456
+-----END RSA PRIVATE KEY-----
+trailing public text";
+    let scrubbed = redact_text(benign_and_private);
+    assert!(scrubbed.contains("-----BEGIN CERTIFICATE-----"));
+    assert!(scrubbed.contains("MIICertBodyPreserved123"));
+    assert!(scrubbed.contains("-----END CERTIFICATE-----"));
+    assert!(!scrubbed.contains("MIIPrivateKeyBodyHidden456"));
+    assert!(scrubbed.contains("[redacted private key]"));
+    assert!(scrubbed.contains("trailing public text"));
+
+    let state = RunState::new(RunId::from_u128(7));
+    let attempt_id = AttemptId::from_u128(8);
+    let diff = "\
+diff --git \"a/certs/server.pem\" \"b/certs/server.pem\"\n\
++QUOTED_PEM_SECRET\n\
+diff --git a/config/plain.txt b/config/plain.txt\n\
+rename from config/plain.txt\n\
+rename to .env.local\n\
++RENAMED_ENV_SECRET\n\
+diff --git a/src/ok.rs b/src/ok.rs\n\
++fn safe() {}\n";
+    let out = build_drift_handover(&state, attempt_id, Some(diff));
+    assert!(!out.contains("QUOTED_PEM_SECRET"));
+    assert!(!out.contains("RENAMED_ENV_SECRET"));
+    assert!(out.contains("fn safe() {}"));
+    assert_eq!(out.matches("[diff withheld: sensitive file]").count(), 2);
+}
+
+#[tokio::test]
+async fn pre_promotion_validity_gate_catches_post_succeeded_drift_when_cached_valid() {
+    let store = Arc::new(MemoryStore::default());
+    let agent = Arc::new(FakeAgent::new());
+    let ids = Arc::new(FakeIds::new());
+    let task_w = TaskId::from_u128(40);
+    let attempt_w = AttemptId::from_u128(81);
+    let (runtime, run_id) = seed_run(
+        Arc::clone(&store),
+        Arc::clone(&agent),
+        Arc::clone(&ids),
+        vec![worker_task(task_w, None)],
+    )
+    .await;
+    runtime
+        .execute(
+            sys(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordExternalChange {
+                    snapshot: base_snapshot(0, "h0", "f0"),
+                    change: ExternalChange {
+                        world_revision: WorldRevision(0),
+                        source: ChangeSource::ManualSync,
+                        from_fingerprint: String::new(),
+                        to_fingerprint: "h0:f0".to_string(),
+                        touched_paths: BTreeSet::new(),
+                        at: Timestamp(1000),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let st = store.load(run_id).await.unwrap().unwrap();
+    start_attempt(
+        &runtime,
+        &ids,
+        task_w,
+        attempt_w,
+        st.world_state.clone(),
+        vec!["src/a.rs".to_string()],
+    )
+    .await;
+    let crit = criteria_hash(&st.tasks[&task_w]);
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordWorkerResult {
+                    attempt: attempt_w,
+                    input_hash: ContentHash::from_hex("in-81"),
+                    candidate_hash: ContentHash::from_hex("cand-81"),
+                    criteria_hash: crit.clone(),
+                    candidate_commit: Some("c81".to_string()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .submit_verdict(
+            verifier(),
+            task_w,
+            attempt_w,
+            VerificationV1 {
+                version: 1,
+                subject_hash: ContentHash::from_hex("cand-81"),
+                criteria_hash: crit,
+                outcome: VerificationOutcome::Pass,
+                evidence_ids: vec!["in-81".to_string()],
+                findings: "ok".to_string(),
+            },
+            VerifierContext {
+                verifier_thread: "v-81".to_string(),
+                environment: "test".to_string(),
+                check_refs: Vec::new(),
+                failed_criteria: Vec::new(),
+                verifier_wrote_tracked_source: false,
+                tainted_evidence: Vec::new(),
+                same_session_override: false,
+            },
+        )
+        .await
+        .unwrap();
+    // External drift arrives after task reached Succeeded: RecordExternalChange
+    // leaves cached attempt_validity[attempt_w].validity == Valid, yet appends
+    // to recent_external_changes.
+    runtime
+        .execute(
+            sys(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordExternalChange {
+                    snapshot: base_snapshot(1, "h1", "f1"),
+                    change: ExternalChange {
+                        world_revision: WorldRevision(1),
+                        source: ChangeSource::RepositoryHead,
+                        from_fingerprint: "h0:f0".to_string(),
+                        to_fingerprint: "h1:f1".to_string(),
+                        touched_paths: ["src/a.rs".to_string()].into_iter().collect(),
+                        at: Timestamp(1100),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let after = store.load(run_id).await.unwrap().unwrap();
+    assert_eq!(after.tasks[&task_w].status, TaskStatus::Succeeded);
+    assert!(after.attempt_validity[&attempt_w].validity.is_valid());
+    let err = pre_promotion_validity_gate(&after, &[attempt_w])
+        .expect_err("must re-evaluate recent_external_changes and reject post-Succeeded drift");
+    assert_eq!(err.code(), "stale_target");
+}
+
+#[tokio::test]
+async fn dispatch_integration_emits_sibling_promotion_before_scan_notify() {
+    use central_application::dispatcher::Dispatcher;
+
+    let store = Arc::new(MemoryStore::default());
+    let agent = Arc::new(FakeAgent::new());
+    let ids = Arc::new(FakeIds::new());
+    let task_w = TaskId::from_u128(50);
+    let task_int = TaskId::from_u128(51);
+    let attempt_w = AttemptId::from_u128(91);
+    let attempt_int = AttemptId::from_u128(92);
+    let (runtime, run_id) = seed_run(
+        Arc::clone(&store),
+        Arc::clone(&agent),
+        Arc::clone(&ids),
+        vec![worker_task(task_w, None), integration_task(task_int, task_w)],
+    )
+    .await;
+    let mut st = store.load(run_id).await.unwrap().unwrap();
+    st.repository = "/tmp".to_string();
+    store.replace_state(&st, st.revision).await.unwrap();
+
+    runtime
+        .execute(
+            sys(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordExternalChange {
+                    snapshot: base_snapshot(0, "base0", "f0"),
+                    change: ExternalChange {
+                        world_revision: WorldRevision(0),
+                        source: ChangeSource::ManualSync,
+                        from_fingerprint: String::new(),
+                        to_fingerprint: "base0:f0".to_string(),
+                        touched_paths: BTreeSet::new(),
+                        at: Timestamp(1000),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let st = store.load(run_id).await.unwrap().unwrap();
+    start_attempt(
+        &runtime,
+        &ids,
+        task_w,
+        attempt_w,
+        st.world_state.clone(),
+        vec!["src/a.rs".to_string()],
+    )
+    .await;
+    let crit = criteria_hash(&st.tasks[&task_w]);
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::RecordWorkerResult {
+                    attempt: attempt_w,
+                    input_hash: ContentHash::from_hex("in-91"),
+                    candidate_hash: ContentHash::from_hex("cand-91"),
+                    criteria_hash: crit.clone(),
+                    candidate_commit: Some("c91".to_string()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .submit_verdict(
+            verifier(),
+            task_w,
+            attempt_w,
+            VerificationV1 {
+                version: 1,
+                subject_hash: ContentHash::from_hex("cand-91"),
+                criteria_hash: crit,
+                outcome: VerificationOutcome::Pass,
+                evidence_ids: vec!["in-91".to_string()],
+                findings: "ok".to_string(),
+            },
+            VerifierContext {
+                verifier_thread: "v-91".to_string(),
+                environment: "test".to_string(),
+                check_refs: Vec::new(),
+                failed_criteria: Vec::new(),
+                verifier_wrote_tracked_source: false,
+                tainted_evidence: Vec::new(),
+                same_session_override: false,
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .execute(
+            user(),
+            CommandEnvelope {
+                id: ids.next_command_id(),
+                expected_revision: None,
+                command: Command::QueueAttempt {
+                    attempt: attempt_int,
+                    task: task_int,
+                    input: "integrate".to_string(),
+                    resources: Vec::new(),
+                    max_parallel: 2,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let obs = Arc::new(FakeWorldObserver::new(base_snapshot(1, "base0", "f0")));
+    *obs.diff.lock().unwrap() = ["src/a.rs".to_string()].into_iter().collect();
+    let ws = Arc::new(FakeWorkspace::new());
+    ws.sealed_refs.lock().unwrap().insert(
+        attempt_w,
+        CandidateRef {
+            attempt_id: attempt_w,
+            commit: "c91".to_string(),
+            tree: "t91".to_string(),
+            parent: "base0".to_string(),
+        },
+    );
+    let urgent = Arc::new(AtomicBool::new(false));
+    let saw_sibling_on_notify = Arc::new(AtomicBool::new(false));
+    let notify_store = Arc::clone(&store);
+    let notify_urgent = Arc::clone(&urgent);
+    let notify_saw = Arc::clone(&saw_sibling_on_notify);
+    let scan_notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        assert!(
+            notify_urgent.load(Ordering::Acquire),
+            "drift_urgent must be set before scan_notify"
+        );
+        let st = notify_store
+            .inner
+            .lock()
+            .expect("lock")
+            .states
+            .get(&run_id)
+            .cloned()
+            .expect("run state");
+        let has_sibling = st
+            .recent_external_changes
+            .iter()
+            .any(|c| c.source == ChangeSource::SiblingPromotion);
+        notify_saw.store(has_sibling, Ordering::SeqCst);
+    });
+    let resolver: Arc<central_application::scheduler::ProfileResolver> =
+        Arc::new(|_s, _t, _a| None);
+    let dispatcher = Dispatcher::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(FakeClock::new(3000)),
+        Arc::clone(&ids) as Arc<dyn IdSource>,
+        Arc::clone(&agent) as Arc<dyn AgentGateway>,
+        resolver,
+        BTreeMap::new(),
+        user(),
+    )
+    .with_workspace_manager(Some(Arc::clone(&ws) as Arc<dyn WorkspaceManager>))
+    .with_world_observer(Some(Arc::clone(&obs) as Arc<dyn WorldObserver>))
+    .with_drift_urgent(Some(Arc::clone(&urgent)))
+    .with_scan_notify(Some(scan_notify));
+
+    dispatcher.dispatch_queued(run_id).await.expect("integrate ok");
+    assert!(saw_sibling_on_notify.load(Ordering::SeqCst));
+    assert!(urgent.load(Ordering::Acquire));
+    assert_eq!(ws.auto_calls.load(Ordering::SeqCst), 1);
+}

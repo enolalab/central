@@ -735,12 +735,6 @@ impl Dispatcher {
                 },
             )
             .await?;
-        if let Some(flag) = &self.drift_urgent {
-            flag.store(true, Ordering::Release);
-        }
-        if let Some(notify) = &self.scan_notify {
-            notify();
-        }
         if let Some(obs) = &self.world_observer {
             let repo_path = Path::new(&state.repository);
             let now = self.clock.now();
@@ -783,6 +777,12 @@ impl Dispatcher {
                     )
                     .await;
             }
+        }
+        if let Some(flag) = &self.drift_urgent {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(notify) = &self.scan_notify {
+            notify();
         }
         Ok(())
     }

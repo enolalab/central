@@ -48,26 +48,36 @@ fn scrub_private_key_blocks(text: &str) -> String {
     let mut cursor = 0;
     while let Some(rel_begin) = lower[cursor..].find("-----begin ") {
         let begin = cursor + rel_begin;
-        let header_end_rel = match lower[begin..].find("-----") {
-            Some(_) => lower[begin + "-----begin ".len()..].find("private key-----"),
-            None => None,
-        };
-        let Some(pk_offset) = header_end_rel else {
-            // Not a PRIVATE KEY block header; keep scanning after this marker.
-            let next = begin + "-----begin ".len();
-            out.push_str(&text[cursor..next]);
-            cursor = next;
+        let begin_after = begin + "-----begin ".len();
+        let begin_line_end = lower[begin_after..]
+            .find('\n')
+            .map_or(lower.len(), |offset| begin_after + offset);
+        let Some(pk_offset) = lower[begin_after..begin_line_end].find("private key-----") else {
+            // Not a PRIVATE KEY block header on this line; keep scanning after this marker.
+            out.push_str(&text[cursor..begin_after]);
+            cursor = begin_after;
             continue;
         };
-        let header_end = begin + "-----begin ".len() + pk_offset + "private key-----".len();
+        let header_end = begin_after + pk_offset + "private key-----".len();
         out.push_str(&text[cursor..begin]);
         out.push_str("[redacted private key]");
-        if let Some(rel_end) = lower[header_end..].find("-----end ") {
-            let end_start = header_end + rel_end;
-            if let Some(end_pk_offset) = lower[end_start + "-----end ".len()..].find("private key-----") {
-                cursor = end_start + "-----end ".len() + end_pk_offset + "private key-----".len();
-                continue;
+        let mut scan = header_end;
+        let mut found_end = None;
+        while let Some(rel_end) = lower[scan..].find("-----end ") {
+            let end_start = scan + rel_end;
+            let end_after = end_start + "-----end ".len();
+            let end_line_end = lower[end_after..]
+                .find('\n')
+                .map_or(lower.len(), |offset| end_after + offset);
+            if let Some(end_pk_offset) = lower[end_after..end_line_end].find("private key-----") {
+                found_end = Some(end_after + end_pk_offset + "private key-----".len());
+                break;
             }
+            scan = end_after;
+        }
+        if let Some(end_pos) = found_end {
+            cursor = end_pos;
+            continue;
         }
         // Truncated block with no closing END marker: scrub to end of input.
         return out;
