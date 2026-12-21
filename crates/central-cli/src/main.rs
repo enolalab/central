@@ -261,6 +261,21 @@ pub enum Commands {
         #[arg(long)]
         run: RunId,
     },
+    /// External-drift inspection and policy controls for a run.
+    Drift {
+        #[command(subcommand)]
+        command: DriftCommands,
+    },
+    /// Attempt lifecycle controls (e.g. restarting stale attempts).
+    Attempt {
+        #[command(subcommand)]
+        command: AttemptCommands,
+    },
+    /// Stale-candidate resolution operations (reverify, repair, discard).
+    Stale {
+        #[command(subcommand)]
+        command: StaleCommands,
+    },
 }
 
 #[derive(Subcommand)]
@@ -451,6 +466,68 @@ pub enum MaintenanceCommands {
         /// Required: deletion never runs without an explicit dry run.
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum DriftCommands {
+    /// Force an immediate read-only external-drift check for a run.
+    Check {
+        #[arg(long)]
+        run: RunId,
+    },
+    /// Update the external-drift policy for a run (omitted optional fields keep current values).
+    Policy {
+        #[arg(long)]
+        run: RunId,
+        /// Auto-cancel live stale attempts when external drift is detected.
+        #[arg(long)]
+        auto_cancel: Option<bool>,
+        /// Maximum automatic restarts allowed per task.
+        #[arg(long)]
+        max_auto_restarts: Option<u8>,
+        /// Global config path patterns (repeatable).
+        #[arg(long = "global-config-pattern")]
+        global_config_patterns: Option<Vec<String>>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AttemptCommands {
+    /// Restart a stale or uncertain worker attempt (handover by default, or --fresh).
+    Restart {
+        #[arg(long)]
+        run: RunId,
+        #[arg(long)]
+        attempt: AttemptId,
+        /// Start fresh on the current world without drift handover context.
+        #[arg(long)]
+        fresh: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum StaleCommands {
+    /// Reverify a stale candidate against the current world.
+    Reverify {
+        #[arg(long)]
+        run: RunId,
+        #[arg(long)]
+        attempt: AttemptId,
+    },
+    /// Queue a repair attempt based on a stale candidate.
+    Repair {
+        #[arg(long)]
+        run: RunId,
+        #[arg(long)]
+        attempt: AttemptId,
+    },
+    /// Discard a stale candidate and reopen the task.
+    Discard {
+        #[arg(long)]
+        run: RunId,
+        #[arg(long)]
+        attempt: AttemptId,
     },
 }
 

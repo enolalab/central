@@ -17,8 +17,9 @@ use central_infrastructure::process::{spawn_detached, DetachPlacement, ALREADY_R
 
 use crate::client::{health_ok, read_server_info, resolve_state_dir, DaemonClient};
 use crate::{
-    Cli, ClientCommands, Commands, DaemonCommands, HandoverCommands, LeaderCommands,
-    MaintenanceCommands, PlanCommands, ProfileCommands, ResultCommands, VerdictCommands,
+    AttemptCommands, Cli, ClientCommands, Commands, DaemonCommands, DriftCommands,
+    HandoverCommands, LeaderCommands, MaintenanceCommands, PlanCommands, ProfileCommands,
+    ResultCommands, StaleCommands, VerdictCommands,
 };
 
 fn print_json(value: &serde_json::Value) {
@@ -177,6 +178,9 @@ pub fn execute(cli: Cli) -> i32 {
         Commands::Profiles { command } => profiles(&state_dir, command),
         Commands::Clients { command } => clients(&state_dir, command),
         Commands::Maintenance { command } => maintenance(&state_dir, command),
+        Commands::Drift { command } => drift(&state_dir, command),
+        Commands::Attempt { command } => attempt_cmd(&state_dir, command),
+        Commands::Stale { command } => stale_cmd(&state_dir, command),
     }
 }
 
@@ -1211,4 +1215,102 @@ fn leader_finish(state_dir: &Path, run: &RunId, attempt: &str) -> i32 {
         }
         Err(message) => fail(&message),
     }
+}
+
+fn print_result(result: Result<serde_json::Value, String>) -> i32 {
+    match result {
+        Ok(value) => {
+            print_json(&value);
+            0
+        }
+        Err(message) => fail(&message),
+    }
+}
+
+fn drift(state_dir: &Path, command: &DriftCommands) -> i32 {
+    let client = match client(state_dir) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    match command {
+        DriftCommands::Check { run } => print_result(
+            client.post_json(&format!("/v1/runs/{run}/drift/check"), &serde_json::json!({})),
+        ),
+        DriftCommands::Policy {
+            run,
+            auto_cancel,
+            max_auto_restarts,
+            global_config_patterns,
+        } => {
+            if auto_cancel.is_none()
+                && max_auto_restarts.is_none()
+                && global_config_patterns.is_none()
+            {
+                return fail(
+                    "policy needs at least one of --auto-cancel, --max-auto-restarts, or --global-config-pattern",
+                );
+            }
+            let auto_cancel_on_stale = match auto_cancel {
+                Some(value) => *value,
+                None => match client.get(&format!("/v1/runs/{run}")) {
+                    Ok(view) => match view["state"]["drift_policy"]["auto_cancel_on_stale"].as_bool()
+                    {
+                        Some(current) => current,
+                        None => {
+                            return fail(
+                                "run response has no drift_policy.auto_cancel_on_stale; pass --auto-cancel",
+                            );
+                        }
+                    },
+                    Err(message) => return fail(&message),
+                },
+            };
+            let mut body = serde_json::json!({
+                "auto_cancel_on_stale": auto_cancel_on_stale,
+            });
+            if let Some(max) = max_auto_restarts {
+                body["max_auto_restarts_per_task"] = serde_json::json!(max);
+            }
+            if let Some(patterns) = global_config_patterns {
+                body["global_config_patterns"] = serde_json::json!(patterns);
+            }
+            print_result(client.put_json(&format!("/v1/runs/{run}/drift-policy"), &body))
+        }
+    }
+}
+
+fn attempt_cmd(state_dir: &Path, command: &AttemptCommands) -> i32 {
+    let client = match client(state_dir) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    match command {
+        AttemptCommands::Restart {
+            run,
+            attempt,
+            fresh,
+        } => {
+            let mode = if *fresh { "fresh" } else { "handover" };
+            print_result(client.post_json(
+                &format!("/v1/runs/{run}/attempts/{attempt}/restart"),
+                &serde_json::json!({ "mode": mode }),
+            ))
+        }
+    }
+}
+
+fn stale_cmd(state_dir: &Path, command: &StaleCommands) -> i32 {
+    let client = match client(state_dir) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    let (run, attempt, action) = match command {
+        StaleCommands::Reverify { run, attempt } => (run, attempt, "reverify"),
+        StaleCommands::Repair { run, attempt } => (run, attempt, "repair"),
+        StaleCommands::Discard { run, attempt } => (run, attempt, "discard"),
+    };
+    print_result(client.post_json(
+        &format!("/v1/runs/{run}/stale/{attempt}/{action}"),
+        &serde_json::json!({}),
+    ))
 }

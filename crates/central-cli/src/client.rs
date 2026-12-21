@@ -90,9 +90,26 @@ impl DaemonClient {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        self.send_json(reqwest::Method::POST, path, body)
+    }
+
+    pub fn put_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.send_json(reqwest::Method::PUT, path, body)
+    }
+
+    fn send_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         let response = self
             .http
-            .post(format!("http://{}{path}", self.addr))
+            .request(method, format!("http://{}{path}", self.addr))
             .bearer_auth(&self.token)
             .json(body)
             .send()
