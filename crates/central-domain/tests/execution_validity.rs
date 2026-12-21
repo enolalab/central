@@ -126,3 +126,40 @@ fn old_run_state_json_deserializes_with_defaults() {
     assert!(!decoded.drift_policy.auto_cancel_on_stale);
     assert_eq!(decoded.drift_policy.max_auto_restarts_per_task, 2);
 }
+
+#[test]
+fn unknown_footprint_requires_real_observed_paths_to_self_clear() {
+    let policy = DriftPolicy::default();
+    let ch = change(2, ChangeSource::WorkingTreeDirty, &["README.md"]);
+
+    // Empty or prefix-only observed_paths ("./", "") must NOT clear UnknownFootprint.
+    let mut rec = record(1, &[], &[]);
+    rec.validity = classify_drift(&rec, &ch, &policy);
+    rec.footprint.observed_paths = BTreeSet::from(["./".to_string(), "".to_string()]);
+    assert!(!rec.footprint.has_observed_paths());
+    assert!(rec.footprint.is_empty());
+    assert!(matches!(
+        reevaluate_with_footprint(&rec, &[ch.clone()], WorldRevision(1), &policy),
+        ExecutionValidity::Uncertain {
+            reason: DriftReason::UnknownFootprint,
+            ..
+        }
+    ));
+
+    // declared_scope alone with empty observed_paths must NOT clear UnknownFootprint.
+    let mut scoped = record(1, &["crates/auth/"], &[]);
+    scoped.validity = ExecutionValidity::Uncertain {
+        reason: DriftReason::UnknownFootprint,
+        source: ChangeSource::WorkingTreeDirty,
+        drifted_paths: vec!["README.md".to_string()],
+        detected_at_world: WorldRevision(2),
+    };
+    assert!(!scoped.footprint.has_observed_paths());
+    assert!(matches!(
+        reevaluate_with_footprint(&scoped, &[ch], WorldRevision(1), &policy),
+        ExecutionValidity::Uncertain {
+            reason: DriftReason::UnknownFootprint,
+            ..
+        }
+    ));
+}

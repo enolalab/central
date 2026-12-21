@@ -62,9 +62,17 @@ pub struct ResourceFootprint {
 }
 
 impl ResourceFootprint {
+    pub fn has_observed_paths(&self) -> bool {
+        self.observed_paths
+            .iter()
+            .any(|p| !normalize_path(p).is_empty())
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.declared_scope.iter().all(|s| normalize_path(s).is_empty())
-            && self.observed_paths.is_empty()
+        self.declared_scope
+            .iter()
+            .all(|s| normalize_path(s).is_empty())
+            && !self.has_observed_paths()
     }
 }
 
@@ -335,7 +343,7 @@ pub fn reevaluate_with_footprint(
         ExecutionValidity::Uncertain {
             reason: DriftReason::UnknownFootprint,
             ..
-        } if !record.footprint.is_empty()
+        } if record.footprint.has_observed_paths()
             && oldest_retained_world_revision <= record.base_world.revision =>
         {
             ExecutionValidity::Valid
