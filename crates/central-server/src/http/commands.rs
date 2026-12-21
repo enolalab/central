@@ -40,6 +40,7 @@ fn runtime_for(state: &AppState, run_id: RunId) -> Runtime {
     )
     // Shares the daemon vault so secret answers dispatch from memory.
     .with_secrets(Arc::clone(&state.secrets))
+    .with_system_actor(state.actor.id)
 }
 
 /// Whether `auth` may issue `command` over the public gateway.
@@ -69,7 +70,13 @@ fn authorize_command(
         | Command::DeferRetry { .. }
         | Command::NoteFallback { .. }
         | Command::RecordExternalRequest { .. }
-        | Command::RecordObservation { .. } => Err(forbidden_system()),
+        | Command::RecordObservation { .. }
+        | Command::RecordExternalChange { .. }
+        | Command::UpdateAttemptFootprint { .. }
+        | Command::RecordDriftReverification { .. }
+        | Command::SettleAttemptCancellation { .. }
+        | Command::RecordApplyProbe { .. }
+        | Command::RecordIntegration { .. } => Err(forbidden_system()),
         Command::RecordWorkerResult { attempt, .. } => match &auth.scope {
             AuthScope::Owner | AuthScope::Control => Ok(()),
             AuthScope::Bridge { attempt: bound, .. } if bound == attempt => Ok(()),
@@ -122,10 +129,35 @@ pub async fn post_command(
     authorize_command(&auth, Some(run_id), &envelope.command)?;
 
     let runtime = runtime_for(&state, run_id);
-    let receipt = runtime
-        .execute(auth.actor.clone(), envelope.clone())
-        .await
-        .map_err(app_error_response)?;
+    let receipt = match envelope.command.clone() {
+        Command::RecordWorkerResult {
+            attempt,
+            input_hash,
+            candidate_hash,
+            criteria_hash,
+            ..
+        } => {
+            let observer = super::results::observer_for_run(&state, run_id).await;
+            central_application::validity::commit_worker_result_hashes_fenced(
+                &runtime,
+                observer,
+                Some(state.workspace.as_ref()),
+                auth.actor,
+                envelope.id,
+                envelope.expected_revision,
+                attempt,
+                input_hash,
+                candidate_hash,
+                criteria_hash,
+            )
+            .await
+            .map_err(app_error_response)?
+        }
+        _ => runtime
+            .execute(auth.actor.clone(), envelope.clone())
+            .await
+            .map_err(app_error_response)?,
+    };
 
     // Dispatch is a separate step after the atomic commit (execute
     // itself never dispatches). Resume reopens the restart barrier and

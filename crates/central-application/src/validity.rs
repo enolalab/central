@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use central_domain::{
-    Actor, ApplyProbeSummary, AttemptId, ChangeSource, Command, CommandEnvelope, ContentHash,
-    Event, ExternalChange, IntegrationCheck, ReuseDecision, RunState, StaleReason, TaskId,
-    TaskKind, WorldRevision, WorldSnapshot,
+    Actor, ApplyProbeSummary, AttemptId, ChangeSource, Command, CommandEnvelope, CommandId,
+    ContentHash, Event, ExternalChange, IntegrationCheck, ReuseDecision, Revision, RunState,
+    StaleReason, TaskId, TaskKind, WorldRevision, WorldSnapshot,
 };
 
 use crate::contracts::{AppError, Receipt};
@@ -20,6 +20,7 @@ use crate::Runtime;
 /// Hard size cap for generated drift handover prompts (32 KiB).
 pub const MAX_DRIFT_HANDOVER_BYTES: usize = 32 * 1024;
 const DEFAULT_REVERIFY_CHECK_TIMEOUT_MS: u64 = 60_000;
+const MAX_DRIFT_CAS_RETRIES: usize = 4;
 
 /// Latest durable `(input_hash, candidate_hash, criteria_hash)` seal for `task`,
 /// folding both `Event::WorkerResultRecorded` and `Event::DriftReverified`.
@@ -91,87 +92,131 @@ pub async fn record_external_change_if_drifted(
     source_kind: &str,
     cached_observed: Option<&ObservedWorld>,
 ) -> Result<Option<WorldRevision>, AppError> {
-    let Some(state) = runtime.store().load(runtime.run_id()).await? else {
-        return Err(AppError::NotFound(format!(
-            "run {} not found",
-            runtime.run_id()
-        )));
-    };
     let observed = match cached_observed {
         Some(cached) => cached.clone(),
-        None => observer
-            .observe_snapshot(repo_root, runtime.clock().now())
-            .await?,
-    };
-    let (from_fp, effective_source, touched_paths) = match state.world_state.as_ref() {
-        None => (
-            String::new(),
-            source,
-            std::collections::BTreeSet::new(),
-        ),
-        Some(prev) => {
-            if prev.head_ref == observed.snapshot.head_ref
-                && prev.dirty_fingerprint == observed.snapshot.dirty_fingerprint
-            {
-                return Ok(None);
-            }
-            let touched = observer
-                .diff_paths(
-                    repo_root,
-                    &prev.head_ref,
-                    &observed.snapshot.head_ref,
-                    &prev.dirty_digests,
-                    &observed.dirty_digests,
-                )
-                .await?;
-            let eff_source = if source == ChangeSource::WorkingTreeDirty
-                && prev.head_ref != observed.snapshot.head_ref
-            {
-                ChangeSource::RepositoryHead
-            } else {
-                source
-            };
-            (
-                format!("{}:{}", prev.head_ref, prev.dirty_fingerprint),
-                eff_source,
-                touched,
-            )
+        None => {
+            observer
+                .observe_snapshot(repo_root, runtime.clock().now())
+                .await?
         }
     };
-    let now = runtime.clock().now();
-    let snapshot = WorldSnapshot {
-        revision: state.world_revision,
-        source_kind: source_kind.to_string(),
-        head_ref: observed.snapshot.head_ref,
-        dirty_fingerprint: observed.snapshot.dirty_fingerprint,
-        dirty_digests: observed.dirty_digests,
-        observed_at: now,
-    };
-    let to_fp = format!("{}:{}", snapshot.head_ref, snapshot.dirty_fingerprint);
-    let change = ExternalChange {
-        world_revision: state.world_revision,
-        source: effective_source,
-        from_fingerprint: from_fp,
-        to_fingerprint: to_fp,
-        touched_paths,
-        at: now,
-    };
-    runtime
-        .execute(
-            Actor::system(runtime.system_actor_id()),
-            CommandEnvelope {
-                id: runtime.ids().next_command_id(),
-                expected_revision: None,
-                command: Command::RecordExternalChange { snapshot, change },
-            },
-        )
-        .await?;
-    let updated = runtime
-        .store()
-        .load(runtime.run_id())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("run {} vanished after drift commit", runtime.run_id())))?;
-    Ok(Some(updated.world_revision))
+    for attempt_idx in 0..MAX_DRIFT_CAS_RETRIES {
+        let Some(state) = runtime.store().load(runtime.run_id()).await? else {
+            return Err(AppError::NotFound(format!(
+                "run {} not found",
+                runtime.run_id()
+            )));
+        };
+        let (from_fp, effective_source, touched_paths) = match state.world_state.as_ref() {
+            None => {
+                let mut touched = std::collections::BTreeSet::new();
+                let mut eff_source = source.clone();
+                let empty_dirty = std::collections::BTreeMap::new();
+                let base_heads: std::collections::BTreeSet<&str> = state
+                    .attempt_validity
+                    .values()
+                    .map(|rec| rec.base_world.head_ref.as_str())
+                    .filter(|head| !head.is_empty())
+                    .collect();
+                for base_head in base_heads {
+                    let paths = observer
+                        .diff_paths(
+                            repo_root,
+                            base_head,
+                            &observed.snapshot.head_ref,
+                            &empty_dirty,
+                            &observed.dirty_digests,
+                        )
+                        .await?;
+                    touched.extend(paths);
+                    if eff_source == ChangeSource::WorkingTreeDirty
+                        && base_head != observed.snapshot.head_ref
+                    {
+                        eff_source = ChangeSource::RepositoryHead;
+                    }
+                }
+                (String::new(), eff_source, touched)
+            }
+            Some(prev) => {
+                if prev.head_ref == observed.snapshot.head_ref
+                    && prev.dirty_fingerprint == observed.snapshot.dirty_fingerprint
+                {
+                    return Ok(None);
+                }
+                let touched = observer
+                    .diff_paths(
+                        repo_root,
+                        &prev.head_ref,
+                        &observed.snapshot.head_ref,
+                        &prev.dirty_digests,
+                        &observed.dirty_digests,
+                    )
+                    .await?;
+                let eff_source = if source == ChangeSource::WorkingTreeDirty
+                    && prev.head_ref != observed.snapshot.head_ref
+                {
+                    ChangeSource::RepositoryHead
+                } else {
+                    source.clone()
+                };
+                (
+                    format!("{}:{}", prev.head_ref, prev.dirty_fingerprint),
+                    eff_source,
+                    touched,
+                )
+            }
+        };
+        let now = runtime.clock().now();
+        let snapshot = WorldSnapshot {
+            revision: state.world_revision,
+            source_kind: source_kind.to_string(),
+            head_ref: observed.snapshot.head_ref.clone(),
+            dirty_fingerprint: observed.snapshot.dirty_fingerprint.clone(),
+            dirty_digests: observed.dirty_digests.clone(),
+            observed_at: now,
+        };
+        let to_fp = format!("{}:{}", snapshot.head_ref, snapshot.dirty_fingerprint);
+        let change = ExternalChange {
+            world_revision: state.world_revision,
+            source: effective_source,
+            from_fingerprint: from_fp,
+            to_fingerprint: to_fp,
+            touched_paths,
+            at: now,
+        };
+        match runtime
+            .execute(
+                Actor::system(runtime.system_actor_id()),
+                CommandEnvelope {
+                    id: runtime.ids().next_command_id(),
+                    expected_revision: None,
+                    command: Command::RecordExternalChange { snapshot, change },
+                },
+            )
+            .await
+        {
+            Ok(_) => {
+                let updated = runtime
+                    .store()
+                    .load(runtime.run_id())
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::NotFound(format!(
+                            "run {} vanished after drift commit",
+                            runtime.run_id()
+                        ))
+                    })?;
+                return Ok(Some(updated.world_revision));
+            }
+            Err(err)
+                if err.code() == "stale_revision" && attempt_idx + 1 < MAX_DRIFT_CAS_RETRIES =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("bounded retry loop always returns on final attempt")
 }
 
 /// Inspect an attempt's live detached worktree (if tracked) and commit any
@@ -189,78 +234,107 @@ pub async fn refresh_attempt_footprint(
         .observed_worktree_paths(Path::new(&ws_ref.worktree), &ws_ref.base_commit)
         .await?;
     if !paths.is_empty() {
-        runtime
-            .execute(
-                Actor::system(runtime.system_actor_id()),
-                CommandEnvelope {
-                    id: runtime.ids().next_command_id(),
-                    expected_revision: None,
-                    command: Command::UpdateAttemptFootprint {
-                        attempt,
-                        observed_paths: paths,
+        for attempt_idx in 0..MAX_DRIFT_CAS_RETRIES {
+            match runtime
+                .execute(
+                    Actor::system(runtime.system_actor_id()),
+                    CommandEnvelope {
+                        id: runtime.ids().next_command_id(),
+                        expected_revision: None,
+                        command: Command::UpdateAttemptFootprint {
+                            attempt,
+                            observed_paths: paths.clone(),
+                        },
                     },
-                },
-            )
-            .await?;
+                )
+                .await
+            {
+                Ok(_) => break,
+                Err(err)
+                    if err.code() == "stale_revision"
+                        && attempt_idx + 1 < MAX_DRIFT_CAS_RETRIES =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
     Ok(Some(ws_ref))
 }
 
-/// Fence and commit a worker result:
-/// 1. Validates report membership/containment before side effects.
+/// Fence and commit an already-sealed worker result (shared by
+/// [`commit_worker_result_fenced`] and `POST /v1/commands` when intercepting
+/// `Command::RecordWorkerResult`):
+/// 1. Validates run existence and (when no receipt exists yet) `expected_revision`.
 /// 2. Observes latest repository world (`RecordExternalChange`) and refreshes
-///    the attempt's worktree footprint (`UpdateAttemptFootprint`) as `Actor::system`.
+///    the attempt's worktree footprint (`UpdateAttemptFootprint`) as `Actor::system`
+///    when the attempt exists in the run.
 /// 3. Seals the live worktree (`seal_live`) — always overwriting any caller
 ///    `candidate_commit` (`None` for scratch-backed attempts).
-/// 4. Commits `Command::RecordWorkerResult`.
+/// 4. Commits `Command::RecordWorkerResult` with `command_id` (and
+///    `expected_revision: None` so pre-check commits never self-conflict).
 /// 5. If fencing created a `StaleCandidate(ExternalDrift)`, immediately runs
 ///    `probe_clean_apply` (or `Unavailable { reason: "no_git_worktree" }`) and
 ///    commits `Command::RecordApplyProbe` as `Actor::system`.
-pub async fn commit_worker_result_fenced(
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_worker_result_hashes_fenced(
     runtime: &Runtime,
     observer: Option<&dyn WorldObserver>,
     workspace: Option<&dyn WorkspaceManager>,
     actor: Actor,
+    command_id: CommandId,
+    expected_revision: Option<Revision>,
     attempt_id: AttemptId,
-    report: WorkerResultV1,
-) -> Result<(Receipt, SealedCandidate), AppError> {
-    if report.attempt_id != attempt_id {
-        return Err(AppError::Validation(format!(
-            "report names attempt {} but the binding requires {attempt_id}",
-            report.attempt_id
-        )));
-    }
+    input_hash: ContentHash,
+    candidate_hash: ContentHash,
+    criteria_hash: ContentHash,
+) -> Result<Receipt, AppError> {
+    let existing_receipt = runtime.store().receipt(actor.id, command_id).await?;
     let run_state = runtime
         .store()
         .load(runtime.run_id())
         .await?
         .ok_or_else(|| AppError::NotFound(format!("run {} not found", runtime.run_id())))?;
-    let seal = verification::seal_candidate(&run_state, &report)?;
-
-    if let Some(obs) = observer {
-        if !run_state.repository.trim().is_empty() {
-            record_external_change_if_drifted(
-                runtime,
-                obs,
-                Path::new(&run_state.repository),
-                ChangeSource::WorkingTreeDirty,
-                "worker_result_fence",
-                None,
-            )
-            .await?;
+    if existing_receipt.is_none() {
+        if let Some(expected) = expected_revision {
+            if expected != run_state.revision {
+                return Err(AppError::Conflict(format!(
+                    "expected revision {} but run is at revision {}",
+                    expected.0, run_state.revision.0
+                )));
+            }
         }
-        if let Some(ws) = workspace {
-            refresh_attempt_footprint(runtime, obs, ws, attempt_id).await?;
+    }
+
+    if existing_receipt.is_none() && run_state.attempts.contains_key(&attempt_id) {
+        if let Some(obs) = observer {
+            if !run_state.repository.trim().is_empty() {
+                record_external_change_if_drifted(
+                    runtime,
+                    obs,
+                    Path::new(&run_state.repository),
+                    ChangeSource::WorkingTreeDirty,
+                    "worker_result_fence",
+                    None,
+                )
+                .await?;
+            }
+            if let Some(ws) = workspace {
+                refresh_attempt_footprint(runtime, obs, ws, attempt_id).await?;
+            }
         }
     }
 
     let sealed_candidate_ref = match workspace {
-        Some(ws) => match ws.seal_live(attempt_id).await {
-            Ok(cand) => Some(cand),
-            Err(AppError::NotFound(_)) => None,
-            Err(other) => return Err(other),
-        },
-        None => None,
+        Some(ws) if existing_receipt.is_none() && run_state.attempts.contains_key(&attempt_id) => {
+            match ws.seal_live(attempt_id).await {
+                Ok(cand) => Some(cand),
+                Err(AppError::NotFound(_)) => None,
+                Err(other) => return Err(other),
+            }
+        }
+        _ => None,
     };
     let candidate_commit = sealed_candidate_ref.as_ref().map(|c| c.commit.clone());
 
@@ -268,18 +342,22 @@ pub async fn commit_worker_result_fenced(
         .execute(
             actor,
             CommandEnvelope {
-                id: runtime.ids().next_command_id(),
+                id: command_id,
                 expected_revision: None,
                 command: Command::RecordWorkerResult {
                     attempt: attempt_id,
-                    input_hash: seal.input_hash.clone(),
-                    candidate_hash: seal.candidate_hash.clone(),
-                    criteria_hash: seal.criteria_hash.clone(),
+                    input_hash,
+                    candidate_hash,
+                    criteria_hash,
                     candidate_commit,
                 },
             },
         )
         .await?;
+
+    if existing_receipt.is_some() {
+        return Ok(receipt);
+    }
 
     if let Some(after) = runtime.store().load(runtime.run_id()).await? {
         if let Some(cand) = after.stale_candidates.get(&attempt_id) {
@@ -330,6 +408,46 @@ pub async fn commit_worker_result_fenced(
         }
     }
 
+    Ok(receipt)
+}
+
+/// Fence and commit a worker result:
+/// 1. Validates report membership/containment before side effects.
+/// 2. Delegates to [`commit_worker_result_hashes_fenced`] for world observation,
+///    footprint refresh, daemon `seal_live`, `RecordWorkerResult`, and apply probing.
+pub async fn commit_worker_result_fenced(
+    runtime: &Runtime,
+    observer: Option<&dyn WorldObserver>,
+    workspace: Option<&dyn WorkspaceManager>,
+    actor: Actor,
+    attempt_id: AttemptId,
+    report: WorkerResultV1,
+) -> Result<(Receipt, SealedCandidate), AppError> {
+    if report.attempt_id != attempt_id {
+        return Err(AppError::Validation(format!(
+            "report names attempt {} but the binding requires {attempt_id}",
+            report.attempt_id
+        )));
+    }
+    let run_state = runtime
+        .store()
+        .load(runtime.run_id())
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("run {} not found", runtime.run_id())))?;
+    let seal = verification::seal_candidate(&run_state, &report)?;
+    let receipt = commit_worker_result_hashes_fenced(
+        runtime,
+        observer,
+        workspace,
+        actor,
+        runtime.ids().next_command_id(),
+        None,
+        attempt_id,
+        seal.input_hash.clone(),
+        seal.candidate_hash.clone(),
+        seal.criteria_hash.clone(),
+    )
+    .await?;
     Ok((receipt, seal))
 }
 
@@ -504,48 +622,48 @@ pub async fn reverify_stale_candidate(
     let check_evidence = match check_ctx {
         None => vec![format!("re-sealed:{merged_tree}")],
         Some((runner, active_plan)) => {
-        let temp_wt = observer
-            .create_temp_detached_worktree(Path::new(&state.repository), &materialized_commit)
-            .await?;
-        let cwd = temp_wt.to_string_lossy().into_owned();
-        let mut evidence = Vec::with_capacity(checks.len());
-        let mut all_passed = true;
-        for check in checks {
-            let result = runner
-                .run(CheckRequest {
-                    approved_plan_hash: active_plan.clone(),
-                    program: check.program,
-                    args: check.args,
-                    cwd: cwd.clone(),
-                    timeout_ms: DEFAULT_REVERIFY_CHECK_TIMEOUT_MS,
-                    allowed_write_roots: vec![cwd.clone()],
-                })
-                .await;
-            match result {
-                Ok(got) if got.exit_code == 0 && !got.timed_out => {
-                    evidence.push(format!(
-                        "{} {} exit={} timeout={} out={} err={}",
-                        got.program,
-                        got.args.join(" "),
-                        got.exit_code,
-                        got.timed_out,
-                        got.stdout_hash,
-                        got.stderr_hash
-                    ));
-                }
-                _ => {
-                    all_passed = false;
-                    break;
+            let temp_wt = observer
+                .create_temp_detached_worktree(Path::new(&state.repository), &materialized_commit)
+                .await?;
+            let cwd = temp_wt.to_string_lossy().into_owned();
+            let mut evidence = Vec::with_capacity(checks.len());
+            let mut all_passed = true;
+            for check in checks {
+                let result = runner
+                    .run(CheckRequest {
+                        approved_plan_hash: active_plan.clone(),
+                        program: check.program,
+                        args: check.args,
+                        cwd: cwd.clone(),
+                        timeout_ms: DEFAULT_REVERIFY_CHECK_TIMEOUT_MS,
+                        allowed_write_roots: vec![cwd.clone()],
+                    })
+                    .await;
+                match result {
+                    Ok(got) if got.exit_code == 0 && !got.timed_out => {
+                        evidence.push(format!(
+                            "{} {} exit={} timeout={} out={} err={}",
+                            got.program,
+                            got.args.join(" "),
+                            got.exit_code,
+                            got.timed_out,
+                            got.stdout_hash,
+                            got.stderr_hash
+                        ));
+                    }
+                    _ => {
+                        all_passed = false;
+                        break;
+                    }
                 }
             }
-        }
-        let _ = observer
-            .remove_temp_worktree(Path::new(&state.repository), &temp_wt)
-            .await;
-        if !all_passed {
-            return Ok((probe_summary, false, probe_receipt));
-        }
-        evidence
+            let _ = observer
+                .remove_temp_worktree(Path::new(&state.repository), &temp_wt)
+                .await;
+            if !all_passed {
+                return Ok((probe_summary, false, probe_receipt));
+            }
+            evidence
         }
     };
 
@@ -587,7 +705,10 @@ pub fn build_drift_handover(
             out.push_str(&format!("Objective: {}\n", task.objective));
         }
     }
-    out.push_str(&format!("Current world revision: {}\n", state.world_revision.0));
+    out.push_str(&format!(
+        "Current world revision: {}\n",
+        state.world_revision.0
+    ));
     if let Some(world) = &state.world_state {
         out.push_str(&format!("Current HEAD: {}\n", world.head_ref));
     }

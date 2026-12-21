@@ -21,7 +21,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use central_application::ports::{Clock, IdSource};
-use central_application::{handover, verification};
+use central_application::handover;
 use central_domain::{AttemptId, Command, CommandEnvelope, Observation, RunId};
 
 use super::auth::{app_error_response, authenticate, AuthScope};
@@ -37,6 +37,22 @@ fn runtime_for(state: &AppState, run_id: RunId) -> central_application::Runtime 
         run_id,
     )
     .with_secrets(Arc::clone(&state.secrets))
+    .with_system_actor(state.actor.id)
+}
+
+pub(crate) async fn observer_for_run(
+    state: &AppState,
+    run_id: RunId,
+) -> Option<&dyn central_application::ports::WorldObserver> {
+    let observer = state.world_observer.as_deref()?;
+    let run_state = state.store.load(run_id).await.ok()??;
+    if run_state.repository.trim().is_empty()
+        || !std::path::Path::new(&run_state.repository).exists()
+    {
+        None
+    } else {
+        Some(observer)
+    }
 }
 
 /// Import rights: the owner, a control client, or the bridge bound to
@@ -89,22 +105,18 @@ pub async fn post_results(
             ),
         ));
     }
-    let run_state = state
-        .store
-        .load(run_id)
-        .await
-        .map_err(app_error_response)?
-        .ok_or_else(|| {
-            error_response(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("run {run_id} not found"),
-            )
-        })?;
-    // Membership + containment against the loaded run, then the exact
-    // seal the verifier must reproduce. A foreign candidate never
-    // reaches the commit.
-    let seal = verification::seal_candidate(&run_state, &report).map_err(|error| {
+    let observer = observer_for_run(&state, run_id).await;
+    let runtime = runtime_for(&state, run_id);
+    let (receipt, seal) = central_application::validity::commit_worker_result_fenced(
+        &runtime,
+        observer,
+        Some(state.workspace.as_ref()),
+        auth.actor,
+        attempt_id,
+        report,
+    )
+    .await
+    .map_err(|error| {
         use central_application::contracts::AppError;
         match error {
             AppError::Validation(message) if message.starts_with("foreign candidate") => {
@@ -113,21 +125,6 @@ pub async fn post_results(
             other => app_error_response(other),
         }
     })?;
-    let envelope = CommandEnvelope {
-        id: state.ids.next_command_id(),
-        expected_revision: None,
-        command: Command::RecordWorkerResult {
-            attempt: attempt_id,
-            input_hash: seal.input_hash.clone(),
-            candidate_hash: seal.candidate_hash.clone(),
-            criteria_hash: seal.criteria_hash.clone(),
-            candidate_commit: None,
-        },
-    };
-    let receipt = runtime_for(&state, run_id)
-        .execute(auth.actor, envelope)
-        .await
-        .map_err(app_error_response)?;
     state.scan_notify.notify_one();
     let receipt = serde_json::to_value(&receipt).map_err(|error| {
         error_response(

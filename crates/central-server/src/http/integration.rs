@@ -15,11 +15,20 @@
 //! auto-dispatch of integration tasks stays a follow-up; nothing here
 //! invents approvals, commits or verdicts.
 
-use axum::extract::{Path, State};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use central_application::ports::workspace::WorkspaceManager;
-use central_domain::{AttemptId, PlanHash, RunId};
+use central_application::ports::{Clock, IdSource};
+use central_application::validity::{
+    pre_promotion_validity_gate, record_external_change_if_drifted, refresh_attempt_footprint,
+};
+use central_application::Runtime;
+use central_domain::{AttemptId, ChangeSource, PlanHash, RunId};
 use serde::{Deserialize, Serialize};
 
 use super::auth::{app_error_response, authenticate};
@@ -90,7 +99,7 @@ fn hex_hash(value: &str) -> Result<PlanHash, ApiError> {
 pub async fn post_integration_run(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(raw_id): Path<String>,
+    AxumPath(raw_id): AxumPath<String>,
     Json(body): Json<IntegrationBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = authenticate(&state, &headers).await?;
@@ -107,19 +116,18 @@ pub async fn post_integration_run(
     // Refuse to integrate for a run that does not exist: the manager
     // keys everything by run, and an orphan integration would have no
     // plan binding to answer to.
-    if state
+    let run_state = state
         .store
         .load(run_id)
         .await
         .map_err(app_error_response)?
-        .is_none()
-    {
-        return Err(error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            format!("run {run_id} not found"),
-        ));
-    }
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("run {run_id} not found"),
+            )
+        })?;
     let attempt = body.attempt.parse::<AttemptId>().map_err(|_| {
         error_response(
             StatusCode::BAD_REQUEST,
@@ -127,6 +135,13 @@ pub async fn post_integration_run(
             format!("invalid attempt id: {}", body.attempt),
         )
     })?;
+    if !run_state.attempts.contains_key(&attempt) {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("attempt {attempt} does not belong to run {run_id}"),
+        ));
+    }
     if body.ref_name.trim().is_empty() || body.base.trim().is_empty() {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -151,6 +166,46 @@ pub async fn post_integration_run(
             "at least one approved check is required; refusing an unchecked promotion",
         ));
     }
+    if let Some(observer) = state.world_observer.as_deref() {
+        let runtime = Runtime::new(
+            Arc::clone(&state.store),
+            Arc::clone(&state.clock) as Arc<dyn Clock>,
+            Arc::clone(&state.ids) as Arc<dyn IdSource>,
+            Arc::clone(&state.agent),
+            run_id,
+        )
+        .with_secrets(Arc::clone(&state.secrets))
+        .with_system_actor(state.actor.id);
+        if !run_state.repository.trim().is_empty() && Path::new(&run_state.repository).exists() {
+            record_external_change_if_drifted(
+                &runtime,
+                observer,
+                Path::new(&run_state.repository),
+                ChangeSource::WorkingTreeDirty,
+                "integration_pre_check",
+                None,
+            )
+            .await
+            .map_err(app_error_response)?;
+        }
+        refresh_attempt_footprint(&runtime, observer, state.workspace.as_ref(), attempt)
+            .await
+            .map_err(app_error_response)?;
+    }
+    let run_state = state
+        .store
+        .load(run_id)
+        .await
+        .map_err(app_error_response)?
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("run {run_id} not found"),
+            )
+        })?;
+    pre_promotion_validity_gate(&run_state, &[attempt]).map_err(app_error_response)?;
+
     let to_approved = |checks: Vec<PlannedCheckBody>| {
         checks
             .into_iter()
@@ -181,6 +236,8 @@ pub async fn post_integration_run(
         )
         .await
         .map_err(app_error_response)?;
+    state.drift_urgent.store(true, Ordering::Release);
+    state.scan_notify.notify_one();
 
     let checks: Vec<CheckReport> = report
         .evidence

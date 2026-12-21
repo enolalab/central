@@ -10,6 +10,7 @@ pub mod runs;
 pub mod artifacts;
 pub mod chat;
 pub mod clients;
+pub mod drift;
 pub mod events;
 pub mod leader;
 pub mod logs;
@@ -30,7 +31,7 @@ use std::sync::Arc;
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 use central_application::ports::{AgentGateway, Clock, IdSource, Store, SyncIntake};
 use central_domain::Actor;
@@ -180,6 +181,24 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/runs/{id}/logs", get(logs::get_logs))
         .route("/v1/runs/{id}/sync", post(sync::post_sync))
+        .route("/v1/runs/{id}/drift/check", post(drift::post_drift_check))
+        .route("/v1/runs/{id}/drift-policy", put(drift::put_drift_policy))
+        .route(
+            "/v1/runs/{id}/attempts/{attempt}/restart",
+            post(drift::post_attempt_restart),
+        )
+        .route(
+            "/v1/runs/{id}/stale/{attempt}/reverify",
+            post(drift::post_stale_reverify),
+        )
+        .route(
+            "/v1/runs/{id}/stale/{attempt}/repair",
+            post(drift::post_stale_repair),
+        )
+        .route(
+            "/v1/runs/{id}/stale/{attempt}/discard",
+            post(drift::post_stale_discard),
+        )
         .route(
             "/v1/runs/{id}/integration/run",
             post(integration::post_integration_run),

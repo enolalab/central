@@ -342,6 +342,91 @@ paths:
       responses:
         '200': { description: queued sync }
 
+  /v1/runs/{id}/drift/check:
+    post:
+      summary: >-
+        Force an immediate read-only external drift check for the run
+        (bypassing dirty debounce) and refresh live attempt footprints.
+        Owner or control only.
+      responses:
+        '200': { description: '{ world_state, changes_recorded, impacted_attempts }' }
+        '400': { description: validation_failed }
+        '401': { description: auth_required }
+        '403': { description: forbidden }
+        '404': { description: not_found }
+        '503': { description: capability_unavailable }
+
+  /v1/runs/{id}/drift-policy:
+    put:
+      summary: >-
+        Update the run's external-drift policy (auto_cancel_on_stale and
+        optional max_auto_restarts_per_task and global_config_patterns;
+        omitted optional fields keep their current values). Owner or
+        control only.
+      responses:
+        '200': { description: '{ receipt, policy }' }
+        '400': { description: validation_failed }
+        '401': { description: auth_required }
+        '403': { description: forbidden }
+        '404': { description: not_found }
+
+  /v1/runs/{id}/attempts/{attempt}/restart:
+    post:
+      summary: >-
+        Restart a stale or uncertain worker attempt (or unblock a
+        drift-capped task) using optional body { mode?: "handover" | "fresh" }.
+        Owner or control only.
+      responses:
+        '200': { description: '{ receipt, new_attempt, awaiting_cancel }' }
+        '400': { description: validation_failed }
+        '401': { description: auth_required }
+        '403': { description: forbidden }
+        '404': { description: not_found }
+        '409': { description: conflict or stale_target }
+
+  /v1/runs/{id}/stale/{attempt}/reverify:
+    post:
+      summary: >-
+        Refresh apply probe and, on clean apply, re-verify a drifted
+        stale candidate against the latest world revision without moving
+        the good ref (running approved checks when present, else
+        re-sealing in AwaitingVerification). Owner or control only.
+      responses:
+        '200': { description: '{ probe, reverified, has_runnable_checks, receipt }' }
+        '400': { description: validation_failed }
+        '401': { description: auth_required }
+        '403': { description: forbidden }
+        '404': { description: not_found }
+        '409': { description: conflict or stale_target }
+        '503': { description: capability_unavailable }
+
+  /v1/runs/{id}/stale/{attempt}/repair:
+    post:
+      summary: >-
+        Assess a quarantined stale candidate as Repair and queue a
+        repair attempt chained to the predecessor with a redacted drift
+        handover. Owner or control only.
+      responses:
+        '200': { description: '{ receipt, new_attempt }' }
+        '400': { description: validation_failed }
+        '401': { description: auth_required }
+        '403': { description: forbidden }
+        '404': { description: not_found }
+        '409': { description: conflict }
+
+  /v1/runs/{id}/stale/{attempt}/discard:
+    post:
+      summary: >-
+        Assess a quarantined stale candidate as Discard and reopen its
+        parked task to Ready. Owner or control only.
+      responses:
+        '200': { description: '{ receipt }' }
+        '400': { description: validation_failed }
+        '401': { description: auth_required }
+        '403': { description: forbidden }
+        '404': { description: not_found }
+        '409': { description: conflict }
+
   /v1/runs/{id}/integration/run:
     post:
       summary: >-
@@ -353,7 +438,8 @@ paths:
         '200': { description: integration receipt and check evidence }
         '400': { description: validation failed }
         '403': { description: forbidden }
-        '409': { description: conflict (merge, stale parent or failed checks) }
+        '404': { description: not_found (unknown run or foreign attempt) }
+        '409': { description: conflict (stale_target, merge, stale parent or failed checks) }
 
   /v1/runs/{id}/dispatch:
     post:
@@ -471,7 +557,47 @@ components:
         instance_epoch: { type: string }
         revision: { type: integer }
         last_seq: { type: integer }
-        state: { type: object }
+        state:
+          type: object
+          properties:
+            world_state:
+              oneOf:
+                - { $ref: '#/components/schemas/WorldStateSummaryV1' }
+                - { type: 'null' }
+            drift_policy: { $ref: '#/components/schemas/DriftPolicyV1' }
+            tasks:
+              type: array
+              items:
+                type: object
+                properties:
+                  auto_restarts_used: { type: integer }
+                  drift_blocked: { type: boolean }
+            attempts:
+              type: array
+              items:
+                type: object
+                properties:
+                  validity: { type: string, enum: [valid, uncertain, stale] }
+                  drift_reason: { type: [string, 'null'] }
+                  drift_source: { type: [string, 'null'] }
+                  drifted_paths: { type: array, items: { type: string } }
+                  base_world_revision: { type: [integer, 'null'] }
+                  auto_cancel_requested: { type: boolean }
+                  recommended_action: { type: string, enum: [continue, verify_again, restart_with_handover, repair] }
+            stale_candidates:
+              type: array
+              items:
+                type: object
+                properties:
+                  reason: { type: string, enum: [plan_superseded, external_drift] }
+                  drift_source: { type: [string, 'null'] }
+                  drifted_paths: { type: array, items: { type: string } }
+                  base_world_revision: { type: [integer, 'null'] }
+                  detected_at_world_revision: { type: [integer, 'null'] }
+                  probe_status: { type: string, enum: [clean, conflict, unavailable, pending] }
+                  conflicting_paths: { type: array, items: { type: string } }
+                  has_runnable_checks: { type: boolean }
+                  recommended_action: { type: string, enum: [verify_again, repair, discard] }
         events:
           type: array
           items: { type: object }
@@ -502,3 +628,19 @@ components:
         scope: { type: string, enum: [read, control, bridge] }
         expires_at: { type: [integer, 'null'] }
         revoked: { type: boolean }
+    WorldStateSummaryV1:
+      type: object
+      required: [revision, source_kind, head_ref, dirty_fingerprint, observed_at]
+      properties:
+        revision: { type: integer }
+        source_kind: { type: string }
+        head_ref: { type: string }
+        dirty_fingerprint: { type: string }
+        observed_at: { type: integer }
+    DriftPolicyV1:
+      type: object
+      required: [auto_cancel_on_stale, max_auto_restarts_per_task, global_config_patterns]
+      properties:
+        auto_cancel_on_stale: { type: boolean }
+        max_auto_restarts_per_task: { type: integer }
+        global_config_patterns: { type: array, items: { type: string } }

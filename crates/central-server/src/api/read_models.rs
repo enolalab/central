@@ -6,82 +6,13 @@
 //! secret scrubber.
 
 use central_application::ports::store::{ChatMessage, UserProfileRecord};
+pub use central_application::redaction::redact_text;
+use central_application::validity::task_has_runnable_checks;
 use central_domain::{
-    Artifact, Attempt, Event, InboxEntry, PlanDocumentV1, PlanRevision, RunState, Task, UsageLedger,
+    ApplyProbeSummary, Artifact, Attempt, AttemptStatus, ChangeSource, DriftReason, Event,
+    ExecutionValidity, InboxEntry, PlanDocumentV1, PlanRevision, ReuseDecision, RunState,
+    StaleCandidate, StaleReason, Task, UsageLedger, WorldSnapshot,
 };
-
-/// Scrub bearer tokens and `secret`-shaped values from free text.
-/// Credential answers are never stored in durable state, so this is
-/// defense in depth, not the primary control.
-pub fn redact_text(text: &str) -> String {
-    let mut out = text.to_string();
-    for marker in ["Bearer ", "bearer ", "BEARER "] {
-        out = scrub_after_marker(&out, marker);
-    }
-    for key in ["secret", "token", "password", "api_key", "apikey"] {
-        out = scrub_key_value(&out, key);
-    }
-    out
-}
-
-fn scrub_after_marker(text: &str, marker: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find(marker) {
-        out.push_str(&rest[..pos + marker.len()]);
-        rest = &rest[pos + marker.len()..];
-        let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
-        if end > 0 {
-            out.push_str("[redacted]");
-        }
-        out.push_str(&rest[end..]);
-        rest = "";
-    }
-    out.push_str(rest);
-    out
-}
-
-fn scrub_key_value(text: &str, key: &str) -> String {
-    // Case-insensitive `key = value` / `key: value` scrubbing without a
-    // regex engine: walk the lowercase view, redact in the original.
-    let lower = text.to_lowercase();
-    let mut out = String::new();
-    let mut cursor = 0;
-    let mut search_from = 0;
-    while let Some(found) = lower[search_from..].find(key) {
-        let start = search_from + found;
-        let mut pos = start + key.len();
-        let bytes = text.as_bytes();
-        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'"' | b'\'') {
-            pos += 1;
-        }
-        if pos >= bytes.len() || !matches!(bytes[pos], b'=' | b':') {
-            search_from = start + key.len();
-            continue;
-        }
-        pos += 1;
-        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'"' | b'\'') {
-            pos += 1;
-        }
-        let mut end = pos;
-        while end < bytes.len()
-            && !bytes[end].is_ascii_whitespace()
-            && !matches!(bytes[end], b'"' | b'\'' | b',' | b'}')
-        {
-            end += 1;
-        }
-        if end == pos {
-            search_from = start + key.len();
-            continue;
-        }
-        out.push_str(&text[cursor..pos]);
-        out.push_str("[redacted]");
-        cursor = end;
-        search_from = end;
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
 
 /// Recursively redact every string inside a JSON payload.
 pub fn redact_value(value: serde_json::Value) -> serde_json::Value {
@@ -99,10 +30,117 @@ pub fn redact_value(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Project the public `world_state` summary (omitting raw `dirty_digests`).
+pub fn project_world_state(world: Option<&WorldSnapshot>) -> serde_json::Value {
+    match world {
+        None => serde_json::Value::Null,
+        Some(snapshot) => serde_json::json!({
+            "revision": snapshot.revision.0,
+            "source_kind": snapshot.source_kind,
+            "head_ref": snapshot.head_ref,
+            "dirty_fingerprint": snapshot.dirty_fingerprint,
+            "observed_at": snapshot.observed_at.0,
+        }),
+    }
+}
+
+fn change_source_label(source: &ChangeSource) -> String {
+    match source {
+        ChangeSource::RepositoryHead => "repository_head".to_string(),
+        ChangeSource::WorkingTreeDirty => "working_tree_dirty".to_string(),
+        ChangeSource::SiblingPromotion => "sibling_promotion".to_string(),
+        ChangeSource::ManualSync => "manual_sync".to_string(),
+        ChangeSource::External(name) => format!("external:{name}"),
+    }
+}
+
+fn drift_reason_label(reason: DriftReason) -> &'static str {
+    match reason {
+        DriftReason::DirectPathOverlap => "direct_path_overlap",
+        DriftReason::SiblingPromotionOverlap => "sibling_promotion_overlap",
+        DriftReason::GlobalConfigChanged => "global_config_changed",
+        DriftReason::UnknownFootprint => "unknown_footprint",
+    }
+}
+
+fn project_stale_candidate(state: &RunState, candidate: &StaleCandidate) -> serde_json::Value {
+    let (reason, drifted_paths, base_world_revision, detected_at_world_revision) =
+        match &candidate.reason {
+            StaleReason::PlanSuperseded => ("plan_superseded", Vec::new(), None, None),
+            StaleReason::ExternalDrift {
+                base_world,
+                detected_at_world,
+                drifted_paths,
+            } => (
+                "external_drift",
+                drifted_paths.clone(),
+                Some(base_world.0),
+                Some(detected_at_world.0),
+            ),
+        };
+    let drift_source = if matches!(candidate.reason, StaleReason::ExternalDrift { .. }) {
+        state
+            .attempt_validity
+            .get(&candidate.attempt_id)
+            .and_then(|rec| match &rec.validity {
+                ExecutionValidity::Uncertain { source, .. }
+                | ExecutionValidity::Stale { source, .. } => Some(change_source_label(source)),
+                ExecutionValidity::Valid => None,
+            })
+    } else {
+        None
+    };
+    let (probe_status, conflicting_paths) = match &candidate.last_probe {
+        Some(ApplyProbeSummary::Clean { .. }) => ("clean", Vec::new()),
+        Some(ApplyProbeSummary::Conflict { paths }) => ("conflict", paths.clone()),
+        Some(ApplyProbeSummary::Unavailable { .. }) => ("unavailable", Vec::new()),
+        None => ("pending", Vec::new()),
+    };
+    let has_runnable_checks = task_has_runnable_checks(state, candidate.task_id);
+    let recommended_action = if candidate.reuse == ReuseDecision::Discard
+        || !state.tasks.contains_key(&candidate.task_id)
+    {
+        "discard"
+    } else {
+        match &candidate.reason {
+            StaleReason::ExternalDrift { .. } => match &candidate.last_probe {
+                Some(ApplyProbeSummary::Clean { .. }) | None => "verify_again",
+                Some(ApplyProbeSummary::Conflict { .. })
+                | Some(ApplyProbeSummary::Unavailable { .. }) => "repair",
+            },
+            StaleReason::PlanSuperseded => match candidate.reuse {
+                ReuseDecision::Discard => "discard",
+                ReuseDecision::Repair => "repair",
+                _ => "verify_again",
+            },
+        }
+    };
+    serde_json::json!({
+        "attempt_id": candidate.attempt_id.to_string(),
+        "task_id": candidate.task_id.to_string(),
+        "bound_plan": candidate.bound_plan.to_string(),
+        "candidate_hash": candidate.candidate_hash.to_string(),
+        "reuse": format!("{:?}", candidate.reuse),
+        "reason": reason,
+        "drift_source": drift_source,
+        "drifted_paths": drifted_paths,
+        "base_world_revision": base_world_revision,
+        "detected_at_world_revision": detected_at_world_revision,
+        "probe_status": probe_status,
+        "conflicting_paths": conflicting_paths,
+        "has_runnable_checks": has_runnable_checks,
+        "recommended_action": recommended_action,
+    })
+}
+
 /// The curated run view: scheduling, approval, budget and verification
 /// state with provenance, without internal scheduling maps.
 pub fn project_state(state: &RunState) -> serde_json::Value {
-    let tasks: Vec<serde_json::Value> = state.tasks.values().map(project_task_inner).collect();
+    let tasks: Vec<serde_json::Value> = state
+        .tasks
+        .values()
+        .map(|task| project_task_inner(state, task))
+        .collect();
     let attempts: Vec<serde_json::Value> = state
         .attempts
         .values()
@@ -115,6 +153,16 @@ pub fn project_state(state: &RunState) -> serde_json::Value {
     let mut artifacts: Vec<serde_json::Value> =
         state.artifacts.values().map(project_artifact).collect();
     artifacts.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    let mut stale_candidates: Vec<serde_json::Value> = state
+        .stale_candidates
+        .values()
+        .map(|candidate| project_stale_candidate(state, candidate))
+        .collect();
+    stale_candidates.sort_by(|left, right| {
+        left["attempt_id"]
+            .as_str()
+            .cmp(&right["attempt_id"].as_str())
+    });
     serde_json::json!({
         "run_id": state.id.to_string(),
         "revision": state.revision.0,
@@ -127,6 +175,12 @@ pub fn project_state(state: &RunState) -> serde_json::Value {
         "pending_plan": state.pending_plan.as_ref().map(|hash| hash.to_string()),
         "worker_profile": state.worker_profile.as_ref().map(|id| id.to_string()),
         "leader_profile": state.leader_profile.as_ref().map(|id| id.to_string()),
+        "world_state": project_world_state(state.world_state.as_ref()),
+        "drift_policy": {
+            "auto_cancel_on_stale": state.drift_policy.auto_cancel_on_stale,
+            "max_auto_restarts_per_task": state.drift_policy.max_auto_restarts_per_task,
+            "global_config_patterns": state.drift_policy.global_config_patterns,
+        },
         "leader_discussion": state.leader_discussion.iter().map(|turn| serde_json::json!({
             "attempt_id": turn.attempt,
             "intent": turn.intent,
@@ -150,17 +204,11 @@ pub fn project_state(state: &RunState) -> serde_json::Value {
             "task_id": task.to_string(),
             "disputes": count,
         })).collect::<Vec<_>>(),
-        "stale_candidates": state.stale_candidates.values().map(|candidate| serde_json::json!({
-            "attempt_id": candidate.attempt_id.to_string(),
-            "task_id": candidate.task_id.to_string(),
-            "bound_plan": candidate.bound_plan.to_string(),
-            "candidate_hash": candidate.candidate_hash.to_string(),
-            "reuse": format!("{:?}", candidate.reuse),
-        })).collect::<Vec<_>>(),
+        "stale_candidates": stale_candidates,
     })
 }
 
-fn project_task_inner(task: &Task) -> serde_json::Value {
+fn project_task_inner(state: &RunState, task: &Task) -> serde_json::Value {
     serde_json::json!({
         "task_id": task.id.to_string(),
         "plan_hash": task.plan_hash.to_string(),
@@ -177,13 +225,15 @@ fn project_task_inner(task: &Task) -> serde_json::Value {
         "profile_id": task.profile_id.as_ref().map(|id| id.to_string()),
         "max_repair_rounds": task.max_repair_rounds,
         "repair_rounds_used": task.repair_rounds_used,
+        "auto_restarts_used": state.auto_restarts_used.get(&task.id).copied().unwrap_or(0),
+        "drift_blocked": state.drift_blocked_tasks.contains(&task.id),
     })
 }
 
 /// One task with its wait reason: why it is not running right now, in
 /// words a client can show without replaying the scheduler.
 pub fn project_task(state: &RunState, task: &Task) -> serde_json::Value {
-    let mut view = project_task_inner(task);
+    let mut view = project_task_inner(state, task);
     let reason = wait_reason(state, task);
     view["wait_reason"] = serde_json::Value::String(reason);
     if let Some(hash) = state.verified_outputs.get(&task.id) {
@@ -238,6 +288,50 @@ pub fn project_attempt(state: &RunState, attempt: &Attempt) -> serde_json::Value
             "thread_id": binding.thread_id,
         })
     });
+    let val_rec = state.attempt_validity.get(&attempt.id);
+    let (validity, drift_reason, drift_source, drifted_paths) = match val_rec.map(|r| &r.validity) {
+        Some(ExecutionValidity::Uncertain {
+            reason,
+            source,
+            drifted_paths,
+            ..
+        }) => (
+            "uncertain",
+            Some(drift_reason_label(*reason)),
+            Some(change_source_label(source)),
+            drifted_paths.clone(),
+        ),
+        Some(ExecutionValidity::Stale {
+            reason,
+            source,
+            drifted_paths,
+            ..
+        }) => (
+            "stale",
+            Some(drift_reason_label(*reason)),
+            Some(change_source_label(source)),
+            drifted_paths.clone(),
+        ),
+        _ => ("valid", None, None, Vec::new()),
+    };
+    let base_world_revision = val_rec.map(|r| r.base_world.revision.0);
+    let auto_cancel_requested = val_rec.is_some_and(|r| r.auto_cancel_requested);
+    let recommended_action = if validity == "valid" {
+        "continue"
+    } else if attempt.status == AttemptStatus::Completed {
+        match state.stale_candidates.get(&attempt.id) {
+            Some(cand) if matches!(cand.reason, StaleReason::ExternalDrift { .. }) => {
+                match &cand.last_probe {
+                    Some(ApplyProbeSummary::Clean { .. }) | None => "verify_again",
+                    Some(ApplyProbeSummary::Conflict { .. })
+                    | Some(ApplyProbeSummary::Unavailable { .. }) => "repair",
+                }
+            }
+            _ => "restart_with_handover",
+        }
+    } else {
+        "restart_with_handover"
+    };
     serde_json::json!({
         "attempt_id": attempt.id.to_string(),
         "task_id": attempt.task_id.to_string(),
@@ -247,6 +341,13 @@ pub fn project_attempt(state: &RunState, attempt: &Attempt) -> serde_json::Value
         "created_at": attempt.created_at.0,
         "session": session,
         "predecessor": state.attempt_predecessor.get(&attempt.id).map(|id| id.to_string()),
+        "validity": validity,
+        "drift_reason": drift_reason,
+        "drift_source": drift_source,
+        "drifted_paths": drifted_paths,
+        "base_world_revision": base_world_revision,
+        "auto_cancel_requested": auto_cancel_requested,
+        "recommended_action": recommended_action,
     })
 }
 

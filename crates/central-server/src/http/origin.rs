@@ -96,7 +96,7 @@ async fn enforce_inner(config: &OriginConfig, request: Request<Body>, next: Next
             .header(axum::http::header::VARY, "Origin")
             .header(
                 axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
-                "GET, POST, OPTIONS",
+                "GET, POST, PUT, OPTIONS",
             )
             .header(
                 axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
