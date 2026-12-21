@@ -197,6 +197,26 @@ pub struct ReuseBindings {
     pub environment: String,
 }
 
+/// Why a candidate was quarantined in [`StaleCandidate`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StaleReason {
+    #[default]
+    PlanSuperseded,
+    ExternalDrift {
+        base_world: crate::WorldRevision,
+        detected_at_world: crate::WorldRevision,
+        drifted_paths: Vec<String>,
+    },
+}
+
+/// Result of probing whether a stale candidate patch applies cleanly to the current world.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApplyProbeSummary {
+    Clean { merged_tree: String },
+    Conflict { paths: Vec<String> },
+    Unavailable { reason: String },
+}
+
 /// A result produced by an attempt bound to a superseded revision,
 /// quarantined with its original provenance. `bound_plan` is never
 /// rewritten: a late result can never become new-plan evidence by
@@ -217,6 +237,14 @@ pub struct StaleCandidate {
     /// The current bindings the concluding assessment was made against.
     #[serde(default)]
     pub verified_against: Option<ReuseBindings>,
+    #[serde(default)]
+    pub reason: StaleReason,
+    #[serde(default)]
+    pub candidate_commit: Option<String>,
+    #[serde(default)]
+    pub last_probe: Option<ApplyProbeSummary>,
+    #[serde(default)]
+    pub last_probe_world: Option<crate::WorldRevision>,
 }
 
 impl StaleCandidate {
@@ -496,6 +524,10 @@ mod tests {
             environment: "env-1".to_string(),
             reuse: ReuseDecision::NeedsAssessment,
             verified_against: None,
+            reason: StaleReason::PlanSuperseded,
+            candidate_commit: None,
+            last_probe: None,
+            last_probe_world: None,
         };
         let same = ReuseBindings {
             input_hash: ContentHash::from_hex("in"),

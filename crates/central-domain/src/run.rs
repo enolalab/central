@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActorId, ArtifactId, AttemptId, ContentHash, MissingUsage, PendingRevision, PlanDocumentV1,
-    PlanHash, ProfileId, Revision, RunId, StaleCandidate, TaskId, TaskKind, Timestamp,
-    UsageAuditEntry, UsageLimits, VerifySpec,
+    ActorId, ArtifactId, AttemptId, AttemptValidityRecord, ContentHash, DriftPolicy,
+    ExternalChange, MissingUsage, PendingRevision, PendingStaleRestart, PlanDocumentV1, PlanHash,
+    ProfileId, Revision, RunId, StaleCandidate, TaskId, TaskKind, Timestamp, UsageAuditEntry,
+    UsageLimits, VerifySpec, WorldRevision, WorldSnapshot,
 };
 
 pub const RUN_STATE_VERSION: u32 = 1;
@@ -365,6 +366,24 @@ pub struct RunState {
     pub leader_attempts: BTreeSet<AttemptId>,
     #[serde(default)]
     pub leader_discussion: Vec<LeaderDiscussion>,
+    #[serde(default)]
+    pub world_state: Option<WorldSnapshot>,
+    #[serde(default)]
+    pub world_revision: WorldRevision,
+    #[serde(default)]
+    pub drift_policy: DriftPolicy,
+    #[serde(default)]
+    pub attempt_validity: BTreeMap<AttemptId, AttemptValidityRecord>,
+    #[serde(default)]
+    pub recent_external_changes: Vec<ExternalChange>,
+    #[serde(default)]
+    pub oldest_retained_world_revision: WorldRevision,
+    #[serde(default)]
+    pub pending_stale_restarts: BTreeMap<AttemptId, PendingStaleRestart>,
+    #[serde(default)]
+    pub auto_restarts_used: BTreeMap<TaskId, u8>,
+    #[serde(default)]
+    pub drift_blocked_tasks: BTreeSet<TaskId>,
 }
 
 impl RunState {
@@ -403,6 +422,15 @@ impl RunState {
             leader_profile: None,
             leader_attempts: BTreeSet::new(),
             leader_discussion: Vec::new(),
+            world_state: None,
+            world_revision: WorldRevision(0),
+            drift_policy: DriftPolicy::default(),
+            attempt_validity: BTreeMap::new(),
+            recent_external_changes: Vec::new(),
+            oldest_retained_world_revision: WorldRevision(0),
+            pending_stale_restarts: BTreeMap::new(),
+            auto_restarts_used: BTreeMap::new(),
+            drift_blocked_tasks: BTreeSet::new(),
         }
     }
 

@@ -13,6 +13,7 @@ pub mod retry;
 pub mod revision;
 pub mod run;
 pub mod scheduling;
+pub mod validity;
 
 pub use budget::{
     admission, apply_usage, budget_exceeded, capped_metric, retry_used, sync_budget_holds,
@@ -53,7 +54,8 @@ pub use retry::{
 };
 pub use revision::{
     active_plan_hash, assess_impact, assess_reuse, criteria_changed, describe_criteria_impact,
-    CriteriaImpact, ImpactSet, PendingRevision, ReuseBindings, ReuseDecision, StaleCandidate,
+    ApplyProbeSummary, CriteriaImpact, ImpactSet, PendingRevision, ReuseBindings, ReuseDecision,
+    StaleCandidate, StaleReason,
 };
 pub use run::{
     Artifact, Attempt, AttemptSession, AttemptStatus, DiscussionIntent, HoldReason,
@@ -63,4 +65,10 @@ pub use run::{
 pub use scheduling::{
     covering_attempt, eligible_tasks, eligible_tasks_ignoring_gate, is_confirmed_terminal,
     is_live_status, live_attempt_count, release_settled_claims, render_input,
+};
+pub use validity::{
+    classify_drift, default_global_config_patterns, normalize_path, reevaluate_with_footprint,
+    AttemptValidityRecord, ChangeSource, DriftPolicy, DriftReason, ExecutionValidity,
+    ExternalChange, PendingStaleRestart, ResourceFootprint, WorldRevision, WorldSnapshot,
+    DEFAULT_MAX_AUTO_RESTARTS_PER_TASK, MAX_AUTO_RESTARTS_LIMIT, MAX_RECENT_EXTERNAL_CHANGES,
 };

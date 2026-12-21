@@ -71,6 +71,7 @@ impl From<DomainError> for AppError {
             DomainError::StaleRevision
             | DomainError::PlanHashMismatch
             | DomainError::StaleRequest
+            | DomainError::StaleTarget(_)
             | DomainError::RequestConflict(_)
             | DomainError::InvalidTransition(_)
             | DomainError::QueueConflict(_) => Self::Conflict(error.to_string()),

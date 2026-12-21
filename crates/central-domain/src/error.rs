@@ -41,6 +41,8 @@ pub enum DomainError {
     UnknownTask(TaskId),
     /// The named attempt is not part of this run (P4 worker-result path).
     UnknownAttempt(AttemptId),
+    /// A command targeted an entity whose state or world revision is stale.
+    StaleTarget(String),
 }
 
 impl fmt::Display for DomainError {
@@ -83,6 +85,7 @@ impl fmt::Display for DomainError {
             Self::QueueConflict(reason) => write!(f, "task is not queueable now: {reason}"),
             Self::UnknownTask(id) => write!(f, "unknown task: {id}"),
             Self::UnknownAttempt(id) => write!(f, "unknown attempt: {id}"),
+            Self::StaleTarget(msg) => write!(f, "stale target: {msg}"),
         }
     }
 }

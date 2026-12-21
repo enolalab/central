@@ -2177,6 +2177,10 @@ fn record_stale_result(
                 environment: report.environment.clone(),
                 reuse: ReuseDecision::NeedsAssessment,
                 verified_against: None,
+                reason: crate::StaleReason::PlanSuperseded,
+                candidate_commit: None,
+                last_probe: None,
+                last_probe_world: None,
             },
         );
     }
