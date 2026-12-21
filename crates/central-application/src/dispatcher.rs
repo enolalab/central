@@ -23,22 +23,23 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::ports::store::UserProfileRecord;
 use central_domain::{
     admission, classify_rejection, failure_for_rejection, Actor, Admission, Attempt, AttemptId,
-    AttemptSession, AttemptStatus, Command, CommandEnvelope, ContentHash, IntegrationCheck,
-    ProfileId, ResolvedProfile, RetryPolicy, RunId, RunState, Task, TaskId, TaskKind, TaskStatus,
-    Timestamp, WorkRequest, WorkRole,
+    AttemptSession, AttemptStatus, ChangeSource, Command, CommandEnvelope, ContentHash,
+    ExternalChange, IntegrationCheck, ProfileId, ResolvedProfile, RetryPolicy, RunId, RunState,
+    Task, TaskId, TaskKind, TaskStatus, Timestamp, WorkRequest, WorkRole, WorldSnapshot,
 };
 
 use crate::contracts::{AppError, DispatchError, DispatchSummary, OpenSession, SendTurn};
 use crate::fallback::{choose_fallback, select_fallback, FallbackOverrides};
 use crate::ports::workspace::{
-    AutoIntegrationRequest, SnapshotRequest, WorkspaceManager, WorkspaceRequest,
+    AutoIntegrationRequest, SnapshotRequest, WorkspaceManager, WorkspaceRef, WorkspaceRequest,
 };
-use crate::ports::{AgentGateway, Clock, IdSource, Store};
+use crate::ports::{AgentGateway, Clock, IdSource, Store, WorldObserver};
 use crate::retries::RetryAction;
 use crate::retries::{classify_open, classify_send, retries_used, retry_due, retry_not_before};
 use crate::scheduler::{ProfileResolver, DEFAULT_MAX_PARALLEL};
@@ -68,6 +69,9 @@ pub struct Dispatcher {
     /// commit and creates one detached worktree per attempt instead of a
     /// scratch directory.
     workspace: Option<Arc<dyn WorkspaceManager>>,
+    world_observer: Option<Arc<dyn WorldObserver>>,
+    drift_urgent: Option<Arc<AtomicBool>>,
+    scan_notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Dispatcher {
@@ -93,6 +97,9 @@ impl Dispatcher {
             actor,
             attempt_scratch_root: None,
             workspace: None,
+            world_observer: None,
+            drift_urgent: None,
+            scan_notify: None,
         }
     }
 
@@ -133,6 +140,25 @@ impl Dispatcher {
         self
     }
 
+    /// Attach a read-only world observer for pre-promotion drift checks and
+    /// post-integration sibling-promotion events.
+    pub fn with_world_observer(mut self, observer: Option<Arc<dyn WorldObserver>>) -> Self {
+        self.world_observer = observer;
+        self
+    }
+
+    /// Attach the shared urgent-drift flag set right after sibling promotions.
+    pub fn with_drift_urgent(mut self, flag: Option<Arc<AtomicBool>>) -> Self {
+        self.drift_urgent = flag;
+        self
+    }
+
+    /// Attach a wake callback triggered after sibling promotions commit.
+    pub fn with_scan_notify(mut self, notify: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        self.scan_notify = notify;
+        self
+    }
+
     fn runtime_for(&self, run_id: RunId) -> Runtime {
         Runtime::new(
             Arc::clone(&self.store),
@@ -141,6 +167,7 @@ impl Dispatcher {
             Arc::clone(&self.agent),
             run_id,
         )
+        .with_system_actor(self.actor.id)
     }
 
     async fn execute_on(
@@ -411,26 +438,48 @@ impl Dispatcher {
         // scratch: only sealed worktrees can ever feed Git integration.
         // A repository without a synced commit defers — Central never
         // invents the base commit.
-        let workspace = match &self.workspace {
+        let (workspace, base_commit) = match &self.workspace {
             Some(manager) => match self.provision_worktree(manager, &state, attempt_id).await? {
-                WorktreeSite::Worktree(path) => path,
+                WorktreeSite::Worktree(ws_ref) => (ws_ref.worktree, Some(ws_ref.base_commit)),
                 WorktreeSite::Defer => return Ok(()),
                 WorktreeSite::Scratch => match &self.attempt_scratch_root {
                     Some(root) => match provision_attempt_scratch(root, run_id, attempt_id) {
-                        Ok(dir) => dir.to_string_lossy().into_owned(),
+                        Ok(dir) => (dir.to_string_lossy().into_owned(), None),
                         Err(_) => return Ok(()),
                     },
-                    None => workspace_label(run_id, attempt_id),
+                    None => (workspace_label(run_id, attempt_id), None),
                 },
             },
             None => match &self.attempt_scratch_root {
                 Some(root) => match provision_attempt_scratch(root, run_id, attempt_id) {
-                    Ok(dir) => dir.to_string_lossy().into_owned(),
+                    Ok(dir) => (dir.to_string_lossy().into_owned(), None),
                     Err(_) => return Ok(()),
                 },
-                None => workspace_label(run_id, attempt_id),
+                None => (workspace_label(run_id, attempt_id), None),
             },
         };
+
+        let base_world = base_commit.map(|head_ref| match state.world_state.as_ref() {
+            Some(existing) => WorldSnapshot {
+                head_ref,
+                ..existing.clone()
+            },
+            None => WorldSnapshot {
+                revision: state.world_revision,
+                source_kind: "worktree_base".to_string(),
+                head_ref,
+                dirty_fingerprint: String::new(),
+                dirty_digests: BTreeMap::new(),
+                observed_at: self.clock.now(),
+            },
+        });
+        let declared_scope: Vec<String> = state
+            .active_plan
+            .as_ref()
+            .and_then(|hash| state.plans.get(hash))
+            .and_then(|rev| rev.document.tasks.iter().find(|t| t.id == task.id))
+            .map(|pt| pt.scope.iter().chain(pt.inputs.iter()).cloned().collect())
+            .unwrap_or_default();
 
         // Claim the send under CAS. A racing dispatcher loses here and
         // never touches the gateway for this attempt.
@@ -439,8 +488,8 @@ impl Dispatcher {
                 run_id,
                 Command::StartDispatch {
                     attempt: attempt_id,
-                    base_world: None,
-                    declared_scope: Vec::new(),
+                    base_world,
+                    declared_scope,
                 },
             )
             .await
@@ -572,6 +621,36 @@ impl Dispatcher {
                 None => return Ok(()),
             }
         }
+        let candidate_attempts: Vec<AttemptId> = latest.values().copied().collect();
+        let gate_state = if let Some(obs) = &self.world_observer {
+            let rt = self.runtime_for(run_id);
+            crate::validity::record_external_change_if_drifted(
+                &rt,
+                obs.as_ref(),
+                Path::new(&state.repository),
+                ChangeSource::WorkingTreeDirty,
+                "pre_integration",
+                None,
+            )
+            .await?;
+            for &cand in &candidate_attempts {
+                crate::validity::refresh_attempt_footprint(
+                    &rt,
+                    obs.as_ref(),
+                    manager.as_ref(),
+                    cand,
+                )
+                .await?;
+            }
+            self.store
+                .load(run_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("run {run_id} vanished pre-integration")))?
+        } else {
+            state.clone()
+        };
+        crate::validity::pre_promotion_validity_gate(&gate_state, &candidate_attempts)?;
+
         let mut sealed = Vec::with_capacity(latest.len());
         for attempt in latest.values() {
             match manager.seal_live(*attempt).await {
@@ -640,20 +719,72 @@ impl Dispatcher {
                 )
             })
             .collect::<Vec<_>>();
-        self.execute_on(
-            run_id,
-            Command::RecordIntegration {
-                task: task.id,
-                attempt: attempt_id,
-                candidate_commit: report.candidate,
-                previous_head: report.receipt.previous_head,
-                new_head: report.receipt.new_head,
-                check_evidence: evidence,
-                candidate_attempts: Vec::new(),
-            },
-        )
-        .await
-        .map(|_| ())
+        let previous_head = report.receipt.previous_head.clone();
+        let new_head = report.receipt.new_head.clone();
+        let committed_state = self
+            .execute_on(
+                run_id,
+                Command::RecordIntegration {
+                    task: task.id,
+                    attempt: attempt_id,
+                    candidate_commit: report.candidate,
+                    previous_head: previous_head.clone(),
+                    new_head: new_head.clone(),
+                    check_evidence: evidence,
+                    candidate_attempts,
+                },
+            )
+            .await?;
+        if let Some(flag) = &self.drift_urgent {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(notify) = &self.scan_notify {
+            notify();
+        }
+        if let Some(obs) = &self.world_observer {
+            let repo_path = Path::new(&state.repository);
+            let now = self.clock.now();
+            if let (Ok(observed), Ok(touched_paths)) = (
+                obs.observe_snapshot(repo_path, now).await,
+                obs.diff_paths(
+                    repo_path,
+                    &previous_head,
+                    &new_head,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                )
+                .await,
+            ) {
+                let snapshot = WorldSnapshot {
+                    revision: committed_state.world_revision,
+                    source_kind: "sibling_promotion".to_string(),
+                    head_ref: observed.snapshot.head_ref,
+                    dirty_fingerprint: observed.snapshot.dirty_fingerprint,
+                    dirty_digests: observed.dirty_digests,
+                    observed_at: now,
+                };
+                let change = ExternalChange {
+                    world_revision: committed_state.world_revision,
+                    source: ChangeSource::SiblingPromotion,
+                    from_fingerprint: previous_head,
+                    to_fingerprint: new_head,
+                    touched_paths,
+                    at: now,
+                };
+                let _ = self
+                    .runtime_for(run_id)
+                    .execute(
+                        Actor::system(self.actor.id),
+                        CommandEnvelope {
+                            id: self.ids.next_command_id(),
+                            expected_revision: None,
+                            command: Command::RecordExternalChange { snapshot, change },
+                        },
+                    )
+                    .await;
+            }
+        }
+        Ok(())
     }
 
     /// An `open` failure happens before any turn exists: quota/auth
@@ -1028,7 +1159,7 @@ fn workspace_label(run_id: RunId, attempt_id: AttemptId) -> String {
 /// targets a synced repository, else the configured scratch fallback.
 /// Anything unusable defers the dispatch instead of inventing a cwd.
 enum WorktreeSite {
-    Worktree(String),
+    Worktree(WorkspaceRef),
     Scratch,
     Defer,
 }
@@ -1075,7 +1206,7 @@ impl Dispatcher {
             })
             .await
         {
-            Ok(workspace) => Ok(WorktreeSite::Worktree(workspace.worktree)),
+            Ok(workspace) => Ok(WorktreeSite::Worktree(workspace)),
             Err(_) => Ok(WorktreeSite::Defer),
         }
     }

@@ -15,6 +15,7 @@
 //! animation state.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use central_domain::{
@@ -27,7 +28,7 @@ use crate::contracts::{AppError, DispatchSummary, SessionRef};
 use crate::dispatcher::Dispatcher;
 use crate::fallback::FallbackOverrides;
 use crate::inbox::SecretVault;
-use crate::ports::{AgentGateway, Clock, IdSource, Store};
+use crate::ports::{AgentGateway, Clock, IdSource, Store, WorldObserver};
 use crate::Runtime;
 
 /// Resolves the frozen profile an attempt dispatches with. The scheduler
@@ -121,6 +122,9 @@ pub struct Scheduler {
     actor: Actor,
     secrets: Arc<SecretVault>,
     workspace: Option<Arc<dyn crate::ports::workspace::WorkspaceManager>>,
+    world_observer: Option<Arc<dyn WorldObserver>>,
+    drift_urgent: Option<Arc<AtomicBool>>,
+    scan_notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Scheduler {
@@ -145,6 +149,9 @@ impl Scheduler {
             actor,
             secrets: Arc::new(SecretVault::new()),
             workspace: None,
+            world_observer: None,
+            drift_urgent: None,
+            scan_notify: None,
         })
     }
 
@@ -166,6 +173,21 @@ impl Scheduler {
         manager: Option<Arc<dyn crate::ports::workspace::WorkspaceManager>>,
     ) -> Self {
         self.workspace = manager;
+        self
+    }
+
+    pub fn with_world_observer(mut self, observer: Option<Arc<dyn WorldObserver>>) -> Self {
+        self.world_observer = observer;
+        self
+    }
+
+    pub fn with_drift_urgent(mut self, flag: Option<Arc<AtomicBool>>) -> Self {
+        self.drift_urgent = flag;
+        self
+    }
+
+    pub fn with_scan_notify(mut self, notify: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        self.scan_notify = notify;
         self
     }
 
@@ -210,6 +232,7 @@ impl Scheduler {
             Arc::clone(&self.agent),
             run_id,
         )
+        .with_system_actor(self.actor.id)
     }
 
     fn dispatcher(&self) -> Dispatcher {
@@ -227,6 +250,9 @@ impl Scheduler {
         .with_max_parallel(self.config.max_parallel)
         .with_attempt_scratch_root(self.config.attempt_scratch_root.clone())
         .with_workspace_manager(self.workspace.clone())
+        .with_world_observer(self.world_observer.clone())
+        .with_drift_urgent(self.drift_urgent.clone())
+        .with_scan_notify(self.scan_notify.clone())
     }
 
     /// Whether the daemon's periodic scan is due.

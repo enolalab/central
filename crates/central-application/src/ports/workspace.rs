@@ -231,6 +231,14 @@ pub trait WorkspaceManager: Send + Sync {
     /// by the manager); scratch-backed or unknown attempts refuse instead
     /// of inventing a candidate.
     async fn seal_live(&self, attempt: AttemptId) -> Result<CandidateRef, AppError>;
+    /// Return the live, manager-owned detached worktree ref for `attempt`,
+    /// if one is currently tracked. Defaults to `None` for non-git managers.
+    async fn live_workspace_ref(
+        &self,
+        _attempt: AttemptId,
+    ) -> Result<Option<WorkspaceRef>, AppError> {
+        Ok(None)
+    }
     /// Run one fully mechanical integration round: seal the attempt's live
     /// worktree, prepare the temporary branch, run the approved checks, and
     /// promote the good ref by compare-and-swap on pass. Fails closed on

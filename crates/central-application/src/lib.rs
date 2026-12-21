@@ -14,12 +14,14 @@ pub mod ports;
 pub mod profiles;
 pub mod quality_loop;
 pub mod recovery;
+pub mod redaction;
 pub mod retries;
 pub mod revisions;
 pub mod runtime;
 pub mod scheduler;
 pub mod usage;
 pub mod user_sync;
+pub mod validity;
 pub mod verification;
 
 pub use runtime::Runtime;

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use central_domain::{
-    decide_envelope, Actor, AttemptId, AttemptStatus, Command, CommandEnvelope, Effect, Event,
+    decide_envelope, Actor, ActorId, AttemptId, AttemptStatus, Command, CommandEnvelope, Effect,
     ProfileId, ProfileRole, RunControl, RunId, RunState, TaskId,
 };
 
@@ -24,6 +24,7 @@ pub struct Runtime {
     ids: Arc<dyn IdSource>,
     agent: Arc<dyn AgentGateway>,
     secrets: Arc<SecretVault>,
+    system_actor_id: ActorId,
     run_id: RunId,
 }
 
@@ -41,6 +42,7 @@ impl Runtime {
             ids,
             agent,
             secrets: Arc::new(SecretVault::new()),
+            system_actor_id: ActorId::from_u128(0),
             run_id,
         }
     }
@@ -50,6 +52,17 @@ impl Runtime {
     /// sends nothing and waits for re-entry instead of replaying secrets.
     pub fn with_secrets(self, secrets: Arc<SecretVault>) -> Self {
         Self { secrets, ..self }
+    }
+
+    /// Set the actor identity used for internal system commands (drift
+    /// observation, footprint updates, cancellation settlement).
+    pub fn with_system_actor(mut self, actor_id: ActorId) -> Self {
+        self.system_actor_id = actor_id;
+        self
+    }
+
+    pub(crate) fn system_actor_id(&self) -> ActorId {
+        self.system_actor_id
     }
 
     pub(crate) fn store(&self) -> &Arc<dyn Store> {
@@ -86,6 +99,7 @@ impl Runtime {
             ids,
             agent,
             secrets: Arc::new(SecretVault::new()),
+            system_actor_id: ActorId::from_u128(0),
             run_id,
         }
     }
@@ -209,25 +223,17 @@ impl Runtime {
         // Bind the latest sealed candidate (if any) so the review names
         // the exact input/candidate/criteria triple it judges; without a
         // seal yet the leader reviews the task as stated.
-        let mut sealed: Option<(String, String, String)> = None;
-        for event in self.store.events(self.run_id).await? {
-            if let Event::WorkerResultRecorded {
-                task: event_task,
-                input_hash,
-                candidate_hash,
-                criteria_hash,
-                ..
-            } = event
-            {
-                if event_task == task {
-                    sealed = Some((
-                        input_hash.to_string(),
-                        candidate_hash.to_string(),
-                        criteria_hash.to_string(),
-                    ));
-                }
-            }
-        }
+        let sealed = crate::validity::latest_task_seal_from_events(
+            self.store.events(self.run_id).await?,
+            task,
+        )
+        .map(|(input_hash, candidate_hash, criteria_hash)| {
+            (
+                input_hash.to_string(),
+                candidate_hash.to_string(),
+                criteria_hash.to_string(),
+            )
+        });
         let criteria = task_state.verify.criteria.join("; ");
         let mut input = format!(
             "Leader review for task {task} (\"{}\").\nTask objective: {}\nVerify criteria: {}.\n",
@@ -411,6 +417,7 @@ impl Runtime {
 
         let mut next_state = state.clone();
         let mut state_changed = false;
+        let mut pending_cancel_settlements: Vec<(AttemptId, bool)> = Vec::new();
         for intent in &pending {
             // Answers only go out while the run is Running, and a secret
             // answer needs its memory-only reference to still resolve.
@@ -562,29 +569,14 @@ impl Runtime {
                                 )
                                 .await?;
                             summary.dispatched += 1;
-                            // The kill is still useful cleanup, but a
-                            // terminal status never regresses: a finish
-                            // that rode along with its own cancel intent
-                            // stays completed.
-                            if let Some(attempt) = next_state.attempts.get_mut(attempt_id) {
-                                if !central_domain::is_confirmed_terminal(attempt.status) {
-                                    attempt.status = AttemptStatus::Cancelled;
-                                    state_changed = true;
-                                }
-                            }
-                            // A cancelled attempt is a confirmed
-                            // terminal: its resource claims release so a
-                            // later tick can schedule the next attempt.
-                            // Unknown outcomes keep theirs.
-                            state_changed |=
-                                central_domain::release_settled_claims(&mut next_state);
+                            pending_cancel_settlements.push((*attempt_id, true));
                         }
                         Ok(_) | Err(_) => {
                             // No usable evidence: the cancel may or
                             // may not have landed. Mark unknown, never
-                            // complete, never resend — unless the
-                            // attempt already reached a terminal state
-                            // through another path, which never regresses.
+                            // complete, never resend — settle via command
+                            // so already-confirmed terminal attempts never
+                            // regress.
                             self.store
                                 .transition_outbox(
                                     intent.id,
@@ -593,12 +585,7 @@ impl Runtime {
                                 )
                                 .await?;
                             summary.unknown += 1;
-                            if let Some(attempt) = next_state.attempts.get_mut(attempt_id) {
-                                if !central_domain::is_confirmed_terminal(attempt.status) {
-                                    attempt.status = AttemptStatus::UnknownOutcome;
-                                    state_changed = true;
-                                }
-                            }
+                            pending_cancel_settlements.push((*attempt_id, false));
                         }
                     }
                 }
@@ -608,6 +595,17 @@ impl Runtime {
             self.store
                 .replace_state(&next_state, state.revision)
                 .await?;
+        }
+        for (attempt, cancelled) in pending_cancel_settlements {
+            self.execute(
+                Actor::system(self.system_actor_id),
+                CommandEnvelope {
+                    id: self.ids.next_command_id(),
+                    expected_revision: None,
+                    command: Command::SettleAttemptCancellation { attempt, cancelled },
+                },
+            )
+            .await?;
         }
         Ok(summary)
     }

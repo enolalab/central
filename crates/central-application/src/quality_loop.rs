@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use central_domain::{
-    decide_quality, Actor, AttemptId, Command, CommandEnvelope, ContentHash, DomainError, Event,
+    decide_quality, Actor, AttemptId, Command, CommandEnvelope, ContentHash, DomainError,
     QualityDecision, RunState, TaskId, TaskStatus, VerificationOutcome, VerificationReport,
 };
 use serde::{Deserialize, Serialize};
@@ -452,27 +452,15 @@ impl Runtime {
         let task_state = state.tasks.get(&task).ok_or_else(|| {
             AppError::NotFound(format!("task {task} is not part of run {}", self.run_id()))
         })?;
-        let recorded = self
-            .store()
-            .events(self.run_id())
-            .await?
-            .into_iter()
-            .filter_map(|event| match event {
-                Event::WorkerResultRecorded {
-                    task: event_task,
-                    input_hash,
-                    candidate_hash,
-                    criteria_hash,
-                    ..
-                } if event_task == task => Some((input_hash, candidate_hash, criteria_hash)),
-                _ => None,
-            })
-            .next_back()
-            .ok_or_else(|| {
-                AppError::NotFound(format!(
-                    "task {task} has no sealed candidate; import the worker result first"
-                ))
-            })?;
+        let recorded = crate::validity::latest_task_seal_from_events(
+            self.store().events(self.run_id()).await?,
+            task,
+        )
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "task {task} has no sealed candidate; import the worker result first"
+            ))
+        })?;
         if recorded.1 != verdict.subject_hash {
             return Err(AppError::Conflict(format!(
                 "stale verdict for task {task}: subject {} is not the sealed candidate; \
