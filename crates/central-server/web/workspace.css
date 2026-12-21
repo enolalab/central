@@ -160,3 +160,32 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
   .chat-message-user, .chat-message-leader { max-width: 100%; }
   .chat-avatar { width: 29px; height: 29px; flex-basis: 29px; }
 }
+
+/* Execution validity & external drift badges, banners, and modal controls. */
+.worker-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.badge-uncertain { background: var(--ambs); color: var(--amb); max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.badge-stale { background: var(--reds); color: var(--red); max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.drift-banner {
+  padding: 6px 10px; border: 1px solid #e6c687; border-radius: 8px;
+  background: var(--ambs); color: var(--amb); font-size: 12px; font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.drift-banner.blocked {
+  border-color: #e2a498; background: var(--reds); color: var(--red);
+}
+.drift-section {
+  display: grid; gap: 8px; padding: 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--paper);
+}
+.drift-paths { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 12px; overflow-wrap: anywhere; }
+.drift-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.drift-policy-box {
+  display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line);
+}
+.drift-check { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+.drift-check input { width: auto; flex-shrink: 0; }
+.drift-list { display: grid; gap: 8px; }
+.drift-issue-row {
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--card);
+}

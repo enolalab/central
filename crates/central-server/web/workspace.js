@@ -9,6 +9,7 @@ let modelCatalog = [];
 let selected = preferences.selected || '';
 let view = preferences.view === 'office' ? 'office' : 'work';
 let busy = false;
+const mutedDriftKeys = new Set();
 const projects = new Map();
 for (const [repository, runIds] of Object.entries(preferences.projects || {})) {
     projects.set(repository, projectState(repository, runIds));
@@ -92,17 +93,18 @@ async function perform(operation) {
     }
 }
 
-function api(path, body) {
-    return request('/v1/' + path, body);
+function api(path, body, method = body !== undefined ? 'POST' : 'GET') {
+    return request('/v1/' + path, body, method);
 }
 
-async function request(path, body) {
-    const write = body !== undefined;
+async function request(path, body, method = body !== undefined ? 'POST' : 'GET') {
+    const verb = String(method).toUpperCase();
+    const hasBody = body !== undefined;
     const response = await fetch(path, {
-        method: write ? 'POST' : 'GET',
+        method: verb,
         cache: 'no-store',
-        headers: { Authorization: 'Bearer ' + token, ...(write ? { 'Content-Type': 'application/json' } : {}) },
-        body: write ? JSON.stringify(body) : undefined,
+        headers: { Authorization: 'Bearer ' + token, ...(hasBody ? { 'Content-Type': 'application/json' } : {}) },
+        body: hasBody ? JSON.stringify(body) : undefined,
     });
     const data = await response.json();
     if (!response.ok) {
@@ -1090,21 +1092,549 @@ function selectAttempt(workspace, attempt) {
     void perform(() => loadLogs(workspace, workspace.run.state.run_id, attempt.attempt_id));
 }
 
+function driftDetectedWorld(attempt, state) {
+    const direct = attempt?.detected_at_world_revision ?? attempt?.detected_at_world;
+    if (direct !== undefined && direct !== null) return direct;
+    return state?.world_state?.revision ?? null;
+}
+
+function driftMuteKey(attemptId, detectedAtWorld) {
+    return JSON.stringify([String(attemptId ?? ''), detectedAtWorld ?? null]);
+}
+
+function isDriftMuted(attempt, state, mutedKeys = mutedDriftKeys) {
+    if (!attempt) return false;
+    return mutedKeys.has(driftMuteKey(attempt.attempt_id, driftDetectedWorld(attempt, state)));
+}
+
+function muteDriftAttempt(attempt, state, mutedKeys = mutedDriftKeys) {
+    if (!attempt) return null;
+    const key = driftMuteKey(attempt.attempt_id, driftDetectedWorld(attempt, state));
+    mutedKeys.add(key);
+    return key;
+}
+
+function shortDriftPath(path) {
+    const text = String(path ?? '');
+    if (!text) return '';
+    const parts = text.split(/[\\/]/).filter(Boolean);
+    if (parts.length <= 2) return text;
+    return parts.at(-1) || text;
+}
+
+function leaderAttemptIds(state) {
+    return new Set((state?.leader_discussion || []).map(turn => turn.attempt_id));
+}
+
+function latestWorkerAttemptForTask(state, taskId) {
+    const leader = leaderAttemptIds(state);
+    return (state?.attempts || [])
+        .filter(item => item.task_id === taskId && !leader.has(item.attempt_id))
+        .sort((left, right) => (right.created_at || 0) - (left.created_at || 0))[0] || null;
+}
+
+function driftActionFor(state, mutedKeys = mutedDriftKeys) {
+    if (!state) return null;
+    const tasks = state.tasks || [];
+    const attempts = state.attempts || [];
+    const leader = leaderAttemptIds(state);
+
+    // Tier 3 (alongside Paused/AwaitingResume): tasks.drift_blocked == true.
+    const blockedTask = tasks.find(task => task.drift_blocked === true);
+    if (blockedTask) {
+        return {
+            kind: 'drift_blocked',
+            tier: 3,
+            task: blockedTask,
+            attempt: latestWorkerAttemptForTask(state, blockedTask.task_id),
+            label: 'Task đã tự dừng do xung đột lặp lại',
+        };
+    }
+
+    // Tier 4: live Stale attempt not muted in browser session memory.
+    const liveStale = attempts
+        .filter(attempt => !leader.has(attempt.attempt_id)
+            && activeStatuses.has(attempt.status)
+            && attempt.validity === 'stale'
+            && !isDriftMuted(attempt, state, mutedKeys))
+        .sort((left, right) => (right.created_at || 0) - (left.created_at || 0))[0];
+    if (liveStale) {
+        const detectedAtWorld = driftDetectedWorld(liveStale, state);
+        return {
+            kind: 'live_stale',
+            tier: 4,
+            task: tasks.find(item => item.task_id === liveStale.task_id) || null,
+            attempt: liveStale,
+            detectedAtWorld,
+            muteKey: driftMuteKey(liveStale.attempt_id, detectedAtWorld),
+            label: 'Lượt đang chạy bị lỗi thời do drift',
+        };
+    }
+
+    // Tier 5: StaleCandidate(ExternalDrift) with reuse == "NeedsAssessment".
+    const candidate = (state.stale_candidates || []).find(
+        item => item.reason === 'external_drift' && item.reuse === 'NeedsAssessment',
+    );
+    if (candidate) {
+        return {
+            kind: 'stale_candidate',
+            tier: 5,
+            task: tasks.find(item => item.task_id === candidate.task_id) || null,
+            attempt: attempts.find(item => item.attempt_id === candidate.attempt_id) || null,
+            candidate,
+            label: 'Kết quả bị ảnh hưởng bởi drift',
+        };
+    }
+
+    return null;
+}
+
+function driftTargetForAttempt(state, attempt, task) {
+    if (!state || !attempt) return null;
+    if (task?.drift_blocked === true) {
+        return {
+            kind: 'drift_blocked',
+            tier: 3,
+            task,
+            attempt,
+            label: 'Task đã tự dừng do xung đột lặp lại',
+        };
+    }
+    const candidate = (state.stale_candidates || []).find(
+        item => item.attempt_id === attempt.attempt_id && item.reason === 'external_drift',
+    );
+    if (candidate) {
+        return {
+            kind: 'stale_candidate',
+            tier: 5,
+            task,
+            attempt,
+            candidate,
+            label: 'Kết quả bị ảnh hưởng bởi drift',
+        };
+    }
+    if (attempt.validity === 'stale' || attempt.validity === 'uncertain') {
+        const detectedAtWorld = driftDetectedWorld(attempt, state);
+        return {
+            kind: 'live_stale',
+            tier: 4,
+            task,
+            attempt,
+            detectedAtWorld,
+            muteKey: driftMuteKey(attempt.attempt_id, detectedAtWorld),
+            label: attempt.validity === 'stale'
+                ? 'Lượt đang chạy bị lỗi thời do drift'
+                : 'Lượt đang chạy cần kiểm lại do drift',
+        };
+    }
+    return null;
+}
+
+function renderWorkerValidityBadge(attempt) {
+    const validity = attempt?.validity || 'valid';
+    if (validity !== 'uncertain' && validity !== 'stale') return null;
+    const firstPath = Array.isArray(attempt.drifted_paths) && attempt.drifted_paths.length
+        ? String(attempt.drifted_paths[0])
+        : '';
+    const shortPath = shortDriftPath(firstPath);
+    if (validity === 'uncertain') {
+        const label = shortPath ? 'Cần kiểm lại · ' + shortPath : 'Cần kiểm lại';
+        const badge = node('span', label, 'tag badge-uncertain');
+        if (firstPath) badge.title = firstPath;
+        return badge;
+    }
+    const label = shortPath ? 'Lỗi thời · ' + shortPath : 'Lỗi thời';
+    const badge = node('span', label, 'tag badge-stale');
+    if (firstPath) badge.title = firstPath;
+    return badge;
+}
+
+function buildAutoRestartBanner(task, driftPolicy) {
+    const used = Number(task?.auto_restarts_used || 0);
+    if (!Number.isFinite(used) || used <= 0) return null;
+    const max = driftPolicy?.max_auto_restarts_per_task ?? 1;
+    const blocked = task?.drift_blocked === true;
+    const text = blocked
+        ? `Tự dừng & chạy lại đã dừng (${used}/${max}) · Cần bạn xử lý`
+        : `Đã tự chạy lại do xung đột (${used}/${max})`;
+    return node('div', text, blocked ? 'drift-banner blocked' : 'drift-banner');
+}
+
+function buildDriftModalSpec(target) {
+    if (target?.kind === 'live_stale') {
+        const uncertain = target.attempt?.validity === 'uncertain';
+        return {
+            title: uncertain ? 'Lượt chạy cần kiểm lại do Drift' : 'Lượt đang chạy bị lỗi thời do Drift',
+            primary: {
+                label: 'Dừng & chạy lại trên nền mới',
+                action: 'restart',
+                mode: 'handover',
+            },
+            secondary: {
+                label: 'Để chạy tiếp (sẽ chặn merge)',
+                action: 'mute',
+            },
+        };
+    }
+    if (target?.kind === 'stale_candidate') {
+        const probeStatus = target.candidate?.probe_status || 'pending';
+        if (probeStatus === 'conflict' || probeStatus === 'unavailable') {
+            return {
+                title: 'Xung đột khi kiểm tra kết quả trên nền mới',
+                primary: {
+                    label: 'Sửa xung đột với handover mới',
+                    action: 'repair',
+                },
+                secondary: {
+                    label: 'Bỏ kết quả này & chạy lại từ đầu',
+                    action: 'discard',
+                },
+            };
+        }
+        const primaryLabel = target.candidate?.has_runnable_checks === true
+            ? 'Áp lên nền mới & chạy checks (không gọi lại LLM)'
+            : 'Áp lên nền mới & chuyển chờ duyệt (không gọi lại LLM)';
+        return {
+            title: 'Đánh giá lại kết quả trên nền mới',
+            primary: {
+                label: primaryLabel,
+                action: 'reverify',
+            },
+            secondary: {
+                label: 'Chạy lại từ đầu',
+                action: 'restart',
+                mode: 'fresh',
+            },
+        };
+    }
+    if (target?.kind === 'drift_blocked') {
+        return {
+            title: 'Task đã bị chặn do tự chạy lại liên tiếp',
+            primary: {
+                label: 'Chạy lại trên nền mới (đặt lại bộ đếm)',
+                action: 'restart',
+                mode: 'handover',
+            },
+            secondary: {
+                label: 'Tắt tự dừng cho run này',
+                action: 'disable_auto_cancel',
+            },
+        };
+    }
+    return null;
+}
+
+function appendDriftKvRow(list, label, value) {
+    if (value === undefined || value === null || value === '') return;
+    list.append(node('dt', label), node('dd', String(value), 'mono'));
+}
+
+function buildDriftPathList(title, paths) {
+    if (!Array.isArray(paths) || !paths.length) return null;
+    const section = node('div', '', 'drift-section');
+    section.append(node('div', title, 'lab'));
+    const list = node('ul', '', 'drift-paths');
+    for (const item of paths) {
+        list.append(node('li', String(item), 'mono'));
+    }
+    section.append(list);
+    return section;
+}
+
+function defaultDriftOps(workspace) {
+    return {
+        close: () => $('dialog').close(),
+        refresh: () => refresh(workspace),
+        perform,
+        rerender: () => render(),
+        reopen: nextTarget => showDriftModal(workspace, nextTarget),
+    };
+}
+
+function buildDriftPolicySection(workspace, ops = defaultDriftOps(workspace)) {
+    const state = workspace?.run?.state;
+    const policy = state?.drift_policy || {};
+    const box = node('div', '', 'drift-policy-box');
+    box.append(node('div', 'Chính sách Drift cho run này', 'lab'));
+
+    const toggleLabel = node('label', '', 'drift-check');
+    const toggle = node('input');
+    toggle.type = 'checkbox';
+    toggle.checked = Boolean(policy.auto_cancel_on_stale);
+    toggleLabel.append(toggle, node('span', 'Tự dừng & chạy lại khi phát hiện xung đột trực tiếp'));
+
+    const maxInput = node('input');
+    maxInput.type = 'number';
+    maxInput.min = '0';
+    maxInput.max = '255';
+    maxInput.step = '1';
+    maxInput.value = String(policy.max_auto_restarts_per_task ?? 1);
+
+    const savedNote = node('p', '', 'sm mu');
+    const save = button('Lưu chính sách Drift', () => ops.perform(async () => {
+        if (!state?.run_id) throw new Error('Chưa có công việc để lưu chính sách Drift.');
+        const parsed = Number.parseInt(maxInput.value, 10);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 255 || String(parsed) !== maxInput.value.trim()) {
+            throw new Error('max_auto_restarts_per_task phải là số nguyên từ 0 đến 255.');
+        }
+        await api(runPath(state.run_id, '/drift-policy'), {
+            auto_cancel_on_stale: Boolean(toggle.checked),
+            max_auto_restarts_per_task: parsed,
+        }, 'PUT');
+        await ops.refresh();
+        savedNote.textContent = 'Đã lưu chính sách Drift.';
+    }), 'btn');
+
+    box.append(
+        toggleLabel,
+        field('Số lần tự chạy lại tối đa (max_auto_restarts_per_task)', maxInput),
+        save,
+        savedNote,
+    );
+    return box;
+}
+
+function renderDriftModalContents(workspace, target, ops = defaultDriftOps(workspace)) {
+    const state = workspace?.run?.state;
+    const spec = buildDriftModalSpec(target);
+    if (!spec) return [node('p', 'Không có thông tin Drift cần xử lý.', 'sm mu')];
+
+    const contents = [];
+    const meta = node('dl', '', 'kv');
+    const task = target.task;
+    const attempt = target.attempt;
+    const candidate = target.candidate;
+    appendDriftKvRow(meta, 'Task', task?.task_id || attempt?.task_id || candidate?.task_id);
+    appendDriftKvRow(meta, 'Attempt', attempt?.attempt_id || candidate?.attempt_id);
+    if (candidate) {
+        appendDriftKvRow(meta, 'Lý do', candidate.reason);
+        appendDriftKvRow(meta, 'Nguồn drift', candidate.drift_source);
+        appendDriftKvRow(meta, 'Probe', candidate.probe_status);
+        appendDriftKvRow(meta, 'Có checks', candidate.has_runnable_checks ? 'Có' : 'Không');
+        appendDriftKvRow(meta, 'World nền', candidate.base_world_revision);
+        appendDriftKvRow(meta, 'World phát hiện', candidate.detected_at_world_revision);
+    } else if (attempt) {
+        appendDriftKvRow(meta, 'Nguồn drift', attempt.drift_source);
+        appendDriftKvRow(meta, 'Lý do drift', attempt.drift_reason);
+        appendDriftKvRow(meta, 'World nền', attempt.base_world_revision);
+        appendDriftKvRow(meta, 'World phát hiện', target.detectedAtWorld ?? driftDetectedWorld(attempt, state));
+    }
+    if (task?.objective) contents.push(node('p', String(task.objective), 'b'));
+    const restartBanner = buildAutoRestartBanner(task, state?.drift_policy);
+    if (restartBanner) contents.push(restartBanner);
+    contents.push(meta);
+
+    const driftedPaths = candidate?.drifted_paths || attempt?.drifted_paths || [];
+    const driftedSection = buildDriftPathList('Đường dẫn bị thay đổi (drifted_paths)', driftedPaths);
+    if (driftedSection) contents.push(driftedSection);
+
+    const conflictPaths = candidate?.conflicting_paths || [];
+    const conflictSection = buildDriftPathList('Đường dẫn xung đột (conflicting_paths)', conflictPaths);
+    if (conflictSection) contents.push(conflictSection);
+
+    const runId = state?.run_id;
+    const attemptId = candidate?.attempt_id || attempt?.attempt_id || '';
+    const executeChoice = choice => () => {
+        if (choice.action === 'mute') {
+            muteDriftAttempt(attempt, state);
+            ops.close();
+            ops.rerender?.();
+            return;
+        }
+        return ops.perform(async () => {
+            if (!runId) throw new Error('Chưa có công việc để thực hiện thao tác Drift.');
+            if (choice.action === 'restart') {
+                if (!attemptId) throw new Error('Không tìm thấy attempt để chạy lại.');
+                await api(runPath(runId, '/attempts/' + encodeURIComponent(attemptId) + '/restart'), {
+                    mode: choice.mode || 'handover',
+                }, 'POST');
+                ops.close();
+                await ops.refresh();
+                return;
+            }
+            if (choice.action === 'reverify') {
+                const res = await api(runPath(runId, '/stale/' + encodeURIComponent(attemptId) + '/reverify'), {}, 'POST');
+                await ops.refresh();
+                if (res?.reverified === true) {
+                    ops.close();
+                } else {
+                    const updated = workspace?.run?.state?.stale_candidates?.find(item => item.attempt_id === attemptId);
+                    if (updated) ops.reopen?.({ ...target, candidate: updated });
+                    else ops.close();
+                }
+                return;
+            }
+            if (choice.action === 'repair') {
+                await api(runPath(runId, '/stale/' + encodeURIComponent(attemptId) + '/repair'), {}, 'POST');
+                ops.close();
+                await ops.refresh();
+                return;
+            }
+            if (choice.action === 'discard') {
+                await api(runPath(runId, '/stale/' + encodeURIComponent(attemptId) + '/discard'), {}, 'POST');
+                ops.close();
+                await ops.refresh();
+                return;
+            }
+            if (choice.action === 'disable_auto_cancel') {
+                await api(runPath(runId, '/drift-policy'), {
+                    auto_cancel_on_stale: false,
+                }, 'PUT');
+                ops.close();
+                await ops.refresh();
+            }
+        });
+    };
+
+    const actions = node('div', '', 'drift-actions');
+    const primaryBtn = button(spec.primary.label, executeChoice(spec.primary), 'btn ink');
+    if (spec.primary.action === 'restart' && !attemptId) primaryBtn.disabled = true;
+    const secondaryBtn = button(spec.secondary.label, executeChoice(spec.secondary), 'btn');
+    actions.append(primaryBtn, secondaryBtn);
+    contents.push(actions);
+    contents.push(buildDriftPolicySection(workspace, ops));
+    return contents;
+}
+
+function showDriftModal(workspace, target) {
+    const spec = buildDriftModalSpec(target);
+    if (!spec) return modal('Drift', node('p', 'Không có thông tin Drift cần xử lý.', 'sm mu'));
+    modal(spec.title, ...renderDriftModalContents(workspace, target));
+}
+
+function showDriftPolicySection(workspace, ops = defaultDriftOps(workspace)) {
+    return buildDriftPolicySection(workspace, ops);
+}
+
+function collectDriftIssues(state) {
+    if (!state) return [];
+    const issues = [];
+    const tasks = state.tasks || [];
+    const attempts = state.attempts || [];
+    const leader = leaderAttemptIds(state);
+    for (const task of tasks) {
+        if (task.drift_blocked === true) {
+            issues.push({
+                kind: 'drift_blocked',
+                tier: 3,
+                task,
+                attempt: latestWorkerAttemptForTask(state, task.task_id),
+                label: 'Task đã tự dừng do xung đột lặp lại',
+            });
+        }
+    }
+    for (const attempt of attempts) {
+        if (leader.has(attempt.attempt_id)) continue;
+        if (activeStatuses.has(attempt.status) && (attempt.validity === 'stale' || attempt.validity === 'uncertain')) {
+            const detectedAtWorld = driftDetectedWorld(attempt, state);
+            issues.push({
+                kind: 'live_stale',
+                tier: 4,
+                task: tasks.find(item => item.task_id === attempt.task_id) || null,
+                attempt,
+                detectedAtWorld,
+                muteKey: driftMuteKey(attempt.attempt_id, detectedAtWorld),
+                label: attempt.validity === 'stale' ? 'Lỗi thời' : 'Cần kiểm lại',
+            });
+        }
+    }
+    for (const candidate of state.stale_candidates || []) {
+        if (candidate.reason !== 'external_drift') continue;
+        issues.push({
+            kind: 'stale_candidate',
+            tier: 5,
+            task: tasks.find(item => item.task_id === candidate.task_id) || null,
+            attempt: attempts.find(item => item.attempt_id === candidate.attempt_id) || null,
+            candidate,
+            label: 'Kết quả bị drift (' + candidate.probe_status + ')',
+        });
+    }
+    return issues;
+}
+
+function showDriftSettings(workspace, checkSummary = null) {
+    if (!token) return showConnection();
+    const state = workspace?.run?.state;
+    if (!state) {
+        return modal('Drift', node('p', 'Chưa có công việc nào đang mở để kiểm tra Drift.', 'sm mu'));
+    }
+    const contents = [];
+    const world = state.world_state;
+    const worldSection = node('div', '', 'drift-section');
+    worldSection.append(node('div', 'Trạng thái mã nguồn (world_state)', 'lab'));
+    if (world) {
+        const meta = node('dl', '', 'kv');
+        appendDriftKvRow(meta, 'Revision', world.revision);
+        appendDriftKvRow(meta, 'Nguồn', world.source_kind);
+        appendDriftKvRow(meta, 'HEAD', world.head_ref ? String(world.head_ref).slice(0, 12) : '');
+        appendDriftKvRow(meta, 'Dirty', world.dirty_fingerprint ? String(world.dirty_fingerprint).slice(0, 12) : '');
+        worldSection.append(meta);
+    } else {
+        worldSection.append(node('p', 'Chưa ghi nhận world_state cho run này.', 'sm mu'));
+    }
+    const checkBtn = button('Kiểm tra Drift ngay', () => perform(async () => {
+        const result = await api(runPath(state.run_id, '/drift/check'), {}, 'POST');
+        await refresh(workspace);
+        const changes = Number(result?.changes_recorded || 0);
+        const impacted = Array.isArray(result?.impacted_attempts) ? result.impacted_attempts.length : 0;
+        showDriftSettings(workspace, `Đã kiểm tra: ${changes} thay đổi mới · ${impacted} lượt bị ảnh hưởng.`);
+    }), 'btn ink');
+    worldSection.append(checkBtn);
+    if (checkSummary) worldSection.append(node('p', checkSummary, 'drift-banner'));
+    contents.push(worldSection);
+
+    const issues = collectDriftIssues(state);
+    const listSection = node('div', '', 'drift-section');
+    listSection.append(node('div', 'Mục cần xử lý (' + issues.length + ')', 'lab'));
+    if (!issues.length) {
+        listSection.append(node('p', 'Không có lượt chạy hay kết quả nào bị drift.', 'sm mu'));
+    } else {
+        const list = node('div', '', 'drift-list');
+        for (const issue of issues) {
+            const row = node('div', '', 'drift-issue-row');
+            const info = node('div', '', 'grow');
+            info.append(
+                node('b', issue.task?.objective || issue.attempt?.attempt_id || issue.candidate?.attempt_id || 'Drift'),
+                node('div', issue.label, 'sm mu'),
+            );
+            row.append(info, button('Chi tiết', () => showDriftModal(workspace, issue)));
+            list.append(row);
+        }
+        listSection.append(list);
+    }
+    contents.push(listSection);
+    contents.push(showDriftPolicySection(workspace));
+    modal('Drift & tính hợp lệ lượt chạy', ...contents);
+}
+
 function renderWorkers(workspace) {
     const state = workspace?.run?.state;
-    const discussion = new Set(state?.leader_discussion?.map(turn => turn.attempt_id) || []);
+    const discussion = leaderAttemptIds(state);
     const attempts = (state?.attempts || []).filter(attempt => !discussion.has(attempt.attempt_id))
         .sort((left, right) => right.created_at - left.created_at);
     const active = attempts.filter(attempt => activeStatuses.has(attempt.status));
     $('worker-count').textContent = active.length ? active.length + ' đang làm' : 'Chưa có worker đang chạy';
+    const seenBannerTask = new Set();
     const rows = attempts.map((attempt, index) => {
         const task = state.tasks.find(item => item.task_id === attempt.task_id);
         const profile = profiles.find(item => item.profile_id === (attempt.profile_id || state.worker_profile));
         const heading = node('div', '', 'row g8');
         const title = 'Lượt ' + (attempts.length - index) + (profile ? ' · ' + profile.name : '');
-        heading.append(node('b', title, 'grow'), node('span', statusLabel(attempt.status), 'tag'));
-        const row = button('', () => selectAttempt(workspace, attempt), 'w' + (workspace.attempt === attempt.attempt_id ? ' sel' : ''));
+        const badges = node('div', '', 'worker-badges');
+        badges.append(node('span', statusLabel(attempt.status), 'tag'));
+        const validityBadge = renderWorkerValidityBadge(attempt);
+        if (validityBadge) badges.append(validityBadge);
+        heading.append(node('b', title, 'grow'), badges);
+        const rowClass = 'w'
+            + (workspace.attempt === attempt.attempt_id ? ' sel' : '')
+            + (attempt.validity === 'stale' || task?.drift_blocked ? ' need' : '');
+        const row = button('', () => selectAttempt(workspace, attempt), rowClass);
         row.append(heading, node('span', task?.objective || state.goal, 'sm mu'));
+        if (task && !seenBannerTask.has(task.task_id)) {
+            seenBannerTask.add(task.task_id);
+            const banner = buildAutoRestartBanner(task, state.drift_policy);
+            if (banner) row.append(banner);
+        }
         return row;
     });
     $('workers').replaceChildren(...(rows.length ? rows : [node('p', 'Các lượt làm việc sẽ xuất hiện ở đây.', 'card sm mu')]));
@@ -1138,6 +1668,12 @@ function renderWorkers(workspace) {
         entries.push(field('Lịch sử công việc', select));
     }
     if (attempt) {
+        const detailBanner = buildAutoRestartBanner(task, state?.drift_policy);
+        if (detailBanner) entries.push(detailBanner);
+        const driftTarget = driftTargetForAttempt(state, attempt, task);
+        if (driftTarget) {
+            entries.push(button('Chi tiết Drift', () => showDriftModal(workspace, driftTarget)));
+        }
         entries.push(node('h3', 'Nhật ký lượt làm việc', 'lab'));
         const logs = node('div', '', 'card log');
         logs.append(...(workspace.logs.length
@@ -1151,18 +1687,37 @@ function renderWorkers(workspace) {
     detail.replaceChildren(...entries);
 }
 
-function actionFor(workspace) {
+function actionFor(workspace, context = {}) {
     const snapshot = workspace?.run;
-    if (!token) return ['Kết nối Central', showConnection];
-    if (!selected) return ['Chọn thư mục project', addProject];
+    const state = snapshot?.state;
+    const connected = context.connected !== undefined ? Boolean(context.connected) : Boolean(token);
+    const hasSelected = context.hasSelected !== undefined ? Boolean(context.hasSelected) : Boolean(selected);
+    const mutedKeys = context.mutedKeys || mutedDriftKeys;
+    if (!connected) return ['Kết nối Central', showConnection];
+    if (!hasSelected) return ['Chọn thư mục project', addProject];
+    // 1. Pending inbox.
     const count = pendingRequests(snapshot).length;
     if (count) return [count + ' yêu cầu đang chờ', () => showInbox(workspace)];
-    if (snapshot?.state.control === 'AwaitingResume' || snapshot?.state.control === 'Paused') {
+    // 2. pending_plan (ordered ahead of Paused/AwaitingResume).
+    if (state?.pending_plan) return ['Có kế hoạch chờ duyệt', () => showPlan(workspace)];
+    // 3. Paused/AwaitingResume or tasks.drift_blocked == true.
+    if (state?.control === 'AwaitingResume' || state?.control === 'Paused') {
         return ['Chờ bạn tiếp tục', () => showControl(workspace, 'Resume', 'Tiếp tục công việc')];
     }
-    if (snapshot?.state.pending_plan) return ['Có kế hoạch chờ duyệt', () => showPlan(workspace)];
-    const { worker, leader } = roleChoices(workspace);
-    if ((!worker || !leader) && !snapshot?.state.active_plan) return ['Chọn model sẵn sàng', chooseAgent];
+    const driftAction = driftActionFor(state, mutedKeys);
+    if (driftAction?.kind === 'drift_blocked') {
+        return [driftAction.label, () => showDriftModal(workspace, driftAction)];
+    }
+    // 4. Live Stale attempt not muted in browser session memory for (attempt_id, detected_at_world).
+    if (driftAction?.kind === 'live_stale') {
+        return [driftAction.label, () => showDriftModal(workspace, driftAction)];
+    }
+    // 5. StaleCandidate(ExternalDrift) with reuse == "NeedsAssessment".
+    if (driftAction?.kind === 'stale_candidate') {
+        return [driftAction.label, () => showDriftModal(workspace, driftAction)];
+    }
+    const { worker, leader } = context.roles || roleChoices(workspace);
+    if ((!worker || !leader) && !state?.active_plan) return ['Chọn model sẵn sàng', chooseAgent];
     return ['Không có gì cần bạn', null];
 }
 
@@ -1247,96 +1802,9 @@ function render({ keepWorkerFocus = false } = {}) {
     followReply(workspace);
 }
 
-$('connect').addEventListener('click', showConnection);
-$('agent-settings').addEventListener('click', openAgentSettings);
-$('add-project').addEventListener('click', addProject);
-$('agent').addEventListener('click', chooseAgent);
-$('board').addEventListener('click', () => showPlan(currentWorkspace()));
-$('office-leader').addEventListener('click', () => {
-    view = 'work';
-    savePreferences();
-    render();
-    $('message').focus();
-});
-$('plan').addEventListener('click', () => {
-    const workspace = currentWorkspace();
-    if (!workspace) return addProject();
-    if (!token) return showConnection();
-    if ($('plan').disabled) return;
-    const body = workspace.draft.trim() || 'Lập kế hoạch từ cuộc trao đổi';
-    void perform(() => sendDiscussion(workspace, body, { intent: 'plan' }));
-});
-$('plan-assume').addEventListener('click', () => {
-    const workspace = currentWorkspace();
-    if (!workspace) return addProject();
-    if (!token) return showConnection();
-    if ($('plan-assume').disabled) return;
-    const body = workspace.draft.trim() || 'Lập kế hoạch từ cuộc trao đổi';
-    void perform(() => sendDiscussion(workspace, body, { intent: planningIntent(workspace) || 'plan', assume: true }));
-});
-$('plan-back').addEventListener('click', () => {
-    const workspace = currentWorkspace();
-    const turn = workspace?.run?.state?.leader_discussion?.at(-1);
-    if (turn) workspace.exitPlanningFor = turn.attempt_id;
-    render();
-    $('message').focus();
-});
-$('stop').addEventListener('click', () => showControl(currentWorkspace(), 'Stop', 'Dừng công việc'));
-$('new-work').addEventListener('click', () => {
-    const workspace = currentWorkspace();
-    workspace.run = null;
-    workspace.newDraft = true;
-    workspace.attempt = '';
-    workspace.chat = [];
-    workspace.logs = [];
-    workspace.replyPreview = '';
-    workspace.draft = '';
-    workspace.mode = 'plan';
-    workspace.exitPlanningFor = '';
-    render();
-    $('message').focus();
-});
-for (const mode of document.querySelectorAll('[data-view]')) {
-    mode.addEventListener('click', () => {
-        view = mode.dataset.view;
-        savePreferences();
-        render();
-    });
-}
-for (const mode of document.querySelectorAll('[data-mode]')) {
-    mode.addEventListener('click', () => {
-        if (!currentWorkspace()) return addProject();
-        currentWorkspace().mode = mode.dataset.mode;
-        render();
-    });
-}
 let welcomeDraft = '';
-$('message').addEventListener('input', event => {
-    const workspace = currentWorkspace();
-    if (workspace) workspace.draft = event.target.value;
-    else welcomeDraft = event.target.value;
-});
-$('composer').addEventListener('submit', event => {
-    event.preventDefault();
-    const workspace = currentWorkspace();
-    if (!workspace) return addProject();
-    if (!token) return showConnection();
-    const body = workspace.draft.trim();
-    if (!body) return;
-    if ($('send').disabled) return;
-    const state = workspace.run?.state;
-    const isConversation = Boolean(state?.leader_discussion?.length || state?.active_plan || state?.pending_plan);
-    const { worker, leader } = roleChoices(workspace);
-    if ((!state?.leader_profile || !state?.worker_profile) && (!worker || !leader)) {
-        chooseAgent();
-    } else if (!isConversation && workspace.mode === 'direct') {
-        void perform(() => submitDirect(workspace, body));
-    } else {
-        void perform(() => sendDiscussion(workspace, body, { intent: currentIntent(workspace) }));
-    }
-});
-
 let polling = false;
+
 async function pollWorkspace() {
     const workspace = currentWorkspace();
     if (!token || !workspace || busy || polling || document.hidden) return;
@@ -1353,10 +1821,126 @@ async function pollWorkspace() {
     }
 }
 
-setInterval(pollWorkspace, 2500);
-$('refresh-chat').addEventListener('click', pollWorkspace);
-window.addEventListener('focus', pollWorkspace);
-document.addEventListener('visibilitychange', pollWorkspace);
-$('dialog').addEventListener('close', pollWorkspace);
+if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+    $('connect').addEventListener('click', showConnection);
+    $('agent-settings').addEventListener('click', openAgentSettings);
+    $('drift-settings').addEventListener('click', () => showDriftSettings(currentWorkspace()));
+    $('add-project').addEventListener('click', addProject);
+    $('agent').addEventListener('click', chooseAgent);
+    $('board').addEventListener('click', () => showPlan(currentWorkspace()));
+    $('office-leader').addEventListener('click', () => {
+        view = 'work';
+        savePreferences();
+        render();
+        $('message').focus();
+    });
+    $('plan').addEventListener('click', () => {
+        const workspace = currentWorkspace();
+        if (!workspace) return addProject();
+        if (!token) return showConnection();
+        if ($('plan').disabled) return;
+        const body = workspace.draft.trim() || 'Lập kế hoạch từ cuộc trao đổi';
+        void perform(() => sendDiscussion(workspace, body, { intent: 'plan' }));
+    });
+    $('plan-assume').addEventListener('click', () => {
+        const workspace = currentWorkspace();
+        if (!workspace) return addProject();
+        if (!token) return showConnection();
+        if ($('plan-assume').disabled) return;
+        const body = workspace.draft.trim() || 'Lập kế hoạch từ cuộc trao đổi';
+        void perform(() => sendDiscussion(workspace, body, { intent: planningIntent(workspace) || 'plan', assume: true }));
+    });
+    $('plan-back').addEventListener('click', () => {
+        const workspace = currentWorkspace();
+        const turn = workspace?.run?.state?.leader_discussion?.at(-1);
+        if (turn) workspace.exitPlanningFor = turn.attempt_id;
+        render();
+        $('message').focus();
+    });
+    $('stop').addEventListener('click', () => showControl(currentWorkspace(), 'Stop', 'Dừng công việc'));
+    $('new-work').addEventListener('click', () => {
+        const workspace = currentWorkspace();
+        workspace.run = null;
+        workspace.newDraft = true;
+        workspace.attempt = '';
+        workspace.chat = [];
+        workspace.logs = [];
+        workspace.replyPreview = '';
+        workspace.draft = '';
+        workspace.mode = 'plan';
+        workspace.exitPlanningFor = '';
+        render();
+        $('message').focus();
+    });
+    for (const mode of document.querySelectorAll('[data-view]')) {
+        mode.addEventListener('click', () => {
+            view = mode.dataset.view;
+            savePreferences();
+            render();
+        });
+    }
+    for (const mode of document.querySelectorAll('[data-mode]')) {
+        mode.addEventListener('click', () => {
+            if (!currentWorkspace()) return addProject();
+            currentWorkspace().mode = mode.dataset.mode;
+            render();
+        });
+    }
+    $('message').addEventListener('input', event => {
+        const workspace = currentWorkspace();
+        if (workspace) workspace.draft = event.target.value;
+        else welcomeDraft = event.target.value;
+    });
+    $('composer').addEventListener('submit', event => {
+        event.preventDefault();
+        const workspace = currentWorkspace();
+        if (!workspace) return addProject();
+        if (!token) return showConnection();
+        const body = workspace.draft.trim();
+        if (!body) return;
+        if ($('send').disabled) return;
+        const state = workspace.run?.state;
+        const isConversation = Boolean(state?.leader_discussion?.length || state?.active_plan || state?.pending_plan);
+        const { worker, leader } = roleChoices(workspace);
+        if ((!state?.leader_profile || !state?.worker_profile) && (!worker || !leader)) {
+            chooseAgent();
+        } else if (!isConversation && workspace.mode === 'direct') {
+            void perform(() => submitDirect(workspace, body));
+        } else {
+            void perform(() => sendDiscussion(workspace, body, { intent: currentIntent(workspace) }));
+        }
+    });
 
-render();
+    setInterval(pollWorkspace, 2500);
+    $('refresh-chat').addEventListener('click', pollWorkspace);
+    window.addEventListener('focus', pollWorkspace);
+    document.addEventListener('visibilitychange', pollWorkspace);
+    $('dialog').addEventListener('close', pollWorkspace);
+
+    render();
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+        mutedDriftKeys,
+        driftDetectedWorld,
+        driftMuteKey,
+        isDriftMuted,
+        muteDriftAttempt,
+        shortDriftPath,
+        driftActionFor,
+        driftTargetForAttempt,
+        actionFor,
+        renderWorkerValidityBadge,
+        buildAutoRestartBanner,
+        buildDriftModalSpec,
+        renderDriftModalContents,
+        buildDriftPolicySection,
+        showDriftModal,
+        showDriftPolicySection,
+        showDriftSettings,
+        collectDriftIssues,
+        api,
+        request,
+    };
+}
