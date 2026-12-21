@@ -1391,3 +1391,294 @@ fn record_integration_rejects_stale_candidate_attempts() {
     .unwrap_err();
     assert!(matches!(err_empty, DomainError::StaleTarget(_)));
 }
+
+#[test]
+fn record_apply_probe_and_reverification_reject_discarded_and_require_completed_awaiting() {
+    let (state, task_id, attempt_id) = seed_running_worker(&["src/auth.rs"]);
+    let stale = decide(
+        &state,
+        &actor_sys(),
+        &Command::RecordExternalChange {
+            snapshot: snap(1, "head2"),
+            change: ext_change(1, ChangeSource::RepositoryHead, &["src/auth.rs"]),
+        },
+        Timestamp(10),
+    )
+    .unwrap()
+    .next;
+    let fenced = record_worker_result(&stale, task_id, attempt_id, Some("deadbeef"), Timestamp(11)).next;
+
+    // Non-Completed attempt is rejected by RecordDriftReverification.
+    let mut not_completed = fenced.clone();
+    not_completed.attempts.get_mut(&attempt_id).unwrap().status = AttemptStatus::Running;
+    assert!(matches!(
+        decide(
+            &not_completed,
+            &actor_sys(),
+            &Command::RecordDriftReverification {
+                attempt: attempt_id,
+                world_revision: WorldRevision(1),
+                candidate_hash: ContentHash::from_hex("cand2"),
+                candidate_commit: None,
+                check_evidence: vec![],
+            },
+            Timestamp(12),
+        )
+        .unwrap_err(),
+        DomainError::InvalidTransition(_)
+    ));
+
+    // Task not in AwaitingVerification is rejected by RecordDriftReverification.
+    let mut wrong_task_status = fenced.clone();
+    wrong_task_status.tasks.get_mut(&task_id).unwrap().status = TaskStatus::Succeeded;
+    assert!(matches!(
+        decide(
+            &wrong_task_status,
+            &actor_sys(),
+            &Command::RecordDriftReverification {
+                attempt: attempt_id,
+                world_revision: WorldRevision(1),
+                candidate_hash: ContentHash::from_hex("cand2"),
+                candidate_commit: None,
+                check_evidence: vec![],
+            },
+            Timestamp(12),
+        )
+        .unwrap_err(),
+        DomainError::InvalidTransition(_)
+    ));
+
+    // Discard the candidate; both RecordApplyProbe and RecordDriftReverification must reject.
+    let discarded = decide(
+        &fenced,
+        &actor_user(),
+        &Command::AssessReuse {
+            attempt: attempt_id,
+            decision: ReuseDecision::Discard,
+            current: ReuseBindings {
+                input_hash: ContentHash::from_hex("in"),
+                candidate_hash: ContentHash::from_hex("cand"),
+                criteria_hash: criteria_hash_for(&fenced.tasks[&task_id].verify),
+                environment: "world:1".into(),
+            },
+        },
+        Timestamp(12),
+    )
+    .unwrap()
+    .next;
+    assert!(matches!(
+        decide(
+            &discarded,
+            &actor_sys(),
+            &Command::RecordApplyProbe {
+                attempt: attempt_id,
+                probe: ApplyProbeSummary::Clean {
+                    merged_tree: "tree123".into(),
+                },
+                world_revision: WorldRevision(1),
+            },
+            Timestamp(13),
+        )
+        .unwrap_err(),
+        DomainError::InvalidTransition(_)
+    ));
+    assert!(matches!(
+        decide(
+            &discarded,
+            &actor_sys(),
+            &Command::RecordDriftReverification {
+                attempt: attempt_id,
+                world_revision: WorldRevision(1),
+                candidate_hash: ContentHash::from_hex("cand2"),
+                candidate_commit: None,
+                check_evidence: vec![],
+            },
+            Timestamp(14),
+        )
+        .unwrap_err(),
+        DomainError::InvalidTransition(_)
+    ));
+}
+
+#[test]
+fn record_integration_ignores_superseded_or_discarded_dep_attempt_but_fences_current() {
+    let (state, worker_task, a1, integ_task) = seed_worker_and_integration(&["src/auth.rs"]);
+    let stale = decide(
+        &state,
+        &actor_sys(),
+        &Command::RecordExternalChange {
+            snapshot: snap(1, "head2"),
+            change: ext_change(1, ChangeSource::RepositoryHead, &["src/auth.rs"]),
+        },
+        Timestamp(10),
+    )
+    .unwrap()
+    .next;
+    let fenced_a1 = record_worker_result(&stale, worker_task, a1, Some("old"), Timestamp(11)).next;
+
+    // Restart stale A1 into A2 -> marks A1 Discard and links attempt_predecessor[A2] = A1.
+    let a2 = AttemptId::from_u128(2);
+    let s_restarted = decide(
+        &fenced_a1,
+        &actor_user(),
+        &Command::RestartStaleAttempt {
+            attempt: a1,
+            new_attempt: a2,
+            handover_input: "fresh".into(),
+            resources: vec![],
+            max_parallel: 3,
+        },
+        Timestamp(12),
+    )
+    .unwrap()
+    .next;
+    let s_a2_disp = decide(
+        &s_restarted,
+        &actor_sys(),
+        &Command::StartDispatch {
+            attempt: a2,
+            base_world: Some(snap(1, "head2")),
+            declared_scope: vec!["src/auth.rs".into()],
+        },
+        Timestamp(13),
+    )
+    .unwrap()
+    .next;
+    let s_a2_done = record_worker_result(&s_a2_disp, worker_task, a2, Some("new"), Timestamp(14)).next;
+    let s_a2_pass = decide(
+        &s_a2_done,
+        &actor_verifier(),
+        &Command::SubmitVerification {
+            task: worker_task,
+            attempt: a2,
+            report: VerificationReport {
+                subject_hash: ContentHash::from_hex("cand"),
+                criteria_hash: criteria_hash_for(&s_a2_done.tasks[&worker_task].verify),
+                outcome: VerificationOutcome::Pass,
+                evidence_ids: vec!["ev-2".into()],
+                failed_criteria: vec![],
+                verifier_thread: "verifier-2".into(),
+                environment: "world:1".into(),
+                check_refs: vec!["check-2".into()],
+                verifier_wrote_tracked_source: false,
+                same_session_override: false,
+                findings: "fresh ok".into(),
+            },
+        },
+        Timestamp(15),
+    )
+    .unwrap()
+    .next;
+
+    let integ_attempt = AttemptId::from_u128(60);
+    let s_iq = decide(
+        &s_a2_pass,
+        &actor_sys(),
+        &Command::QueueAttempt {
+            attempt: integ_attempt,
+            task: integ_task,
+            input: "promote".into(),
+            resources: vec![],
+            max_parallel: 3,
+        },
+        Timestamp(16),
+    )
+    .unwrap()
+    .next;
+    let s_id = decide(
+        &s_iq,
+        &actor_sys(),
+        &Command::StartDispatch {
+            attempt: integ_attempt,
+            base_world: None,
+            declared_scope: vec![],
+        },
+        Timestamp(17),
+    )
+    .unwrap()
+    .next;
+
+    // 1. Discarded & superseded stale A1 does not block integration when A2 is Valid.
+    assert!(decide(
+        &s_id,
+        &actor_sys(),
+        &Command::RecordIntegration {
+            task: integ_task,
+            attempt: integ_attempt,
+            candidate_commit: "new".into(),
+            previous_head: "head2".into(),
+            new_head: "head3".into(),
+            check_evidence: vec!["true:0".into()],
+            candidate_attempts: vec![],
+        },
+        Timestamp(18),
+    )
+    .is_ok());
+
+    // 2. Even without Discard, predecessor of a Completed attempt on the same task is ignored.
+    let mut pred_only = s_id.clone();
+    pred_only.stale_candidates.get_mut(&a1).unwrap().reuse = ReuseDecision::NeedsAssessment;
+    assert_eq!(pred_only.attempt_predecessor.get(&a2), Some(&a1));
+    assert!(decide(
+        &pred_only,
+        &actor_sys(),
+        &Command::RecordIntegration {
+            task: integ_task,
+            attempt: integ_attempt,
+            candidate_commit: "new".into(),
+            previous_head: "head2".into(),
+            new_head: "head3".into(),
+            check_evidence: vec!["true:0".into()],
+            candidate_attempts: vec![],
+        },
+        Timestamp(18),
+    )
+    .is_ok());
+
+    // 3. Explicit candidate_attempts still rejects stale A1 unconditionally.
+    assert!(matches!(
+        decide(
+            &s_id,
+            &actor_sys(),
+            &Command::RecordIntegration {
+                task: integ_task,
+                attempt: integ_attempt,
+                candidate_commit: "old".into(),
+                previous_head: "head2".into(),
+                new_head: "head3".into(),
+                check_evidence: vec!["true:0".into()],
+                candidate_attempts: vec![a1],
+            },
+            Timestamp(18),
+        )
+        .unwrap_err(),
+        DomainError::StaleTarget(_)
+    ));
+
+    // 4. If current A2 becomes Stale, empty candidate_attempts rejects with StaleTarget.
+    let mut a2_stale = s_id;
+    a2_stale.attempt_validity.get_mut(&a2).unwrap().validity = ExecutionValidity::Stale {
+        reason: central_domain::DriftReason::DirectPathOverlap,
+        source: ChangeSource::RepositoryHead,
+        drifted_paths: vec!["src/auth.rs".into()],
+        detected_at_world: WorldRevision(2),
+    };
+    assert!(matches!(
+        decide(
+            &a2_stale,
+            &actor_sys(),
+            &Command::RecordIntegration {
+                task: integ_task,
+                attempt: integ_attempt,
+                candidate_commit: "new".into(),
+                previous_head: "head2".into(),
+                new_head: "head3".into(),
+                check_evidence: vec!["true:0".into()],
+                candidate_attempts: vec![],
+            },
+            Timestamp(19),
+        )
+        .unwrap_err(),
+        DomainError::StaleTarget(_)
+    ));
+}

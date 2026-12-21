@@ -1818,6 +1818,11 @@ fn record_apply_probe(
             "stale candidate for attempt {attempt} is not caused by external drift"
         )));
     }
+    if cand.reuse == ReuseDecision::Discard {
+        return Err(DomainError::InvalidTransition(format!(
+            "stale candidate for attempt {attempt} has been discarded"
+        )));
+    }
     let mut next = state.clone();
     if let Some(record) = next.stale_candidates.get_mut(&attempt) {
         record.last_probe = Some(probe.clone());
@@ -1863,7 +1868,32 @@ fn record_drift_reverification(
             "stale candidate for attempt {attempt} is not caused by external drift"
         )));
     }
+    if cand.reuse == ReuseDecision::Discard {
+        return Err(DomainError::InvalidTransition(format!(
+            "stale candidate for attempt {attempt} has been discarded"
+        )));
+    }
     let task_id = cand.task_id;
+    let attempt_rec = state
+        .attempts
+        .get(&attempt)
+        .ok_or(DomainError::UnknownAttempt(attempt))?;
+    if attempt_rec.status != AttemptStatus::Completed {
+        return Err(DomainError::InvalidTransition(format!(
+            "attempt {attempt} is {:?}; only a completed attempt can be drift-reverified",
+            attempt_rec.status
+        )));
+    }
+    let task_rec = state
+        .tasks
+        .get(&task_id)
+        .ok_or(DomainError::UnknownTask(task_id))?;
+    if task_rec.status != TaskStatus::AwaitingVerification {
+        return Err(DomainError::InvalidTransition(format!(
+            "task {task_id} is {:?}; drift reverification requires AwaitingVerification",
+            task_rec.status
+        )));
+    }
     let input_hash = cand.input_hash.clone();
     let criteria_hash = cand.criteria_hash.clone();
 
@@ -2064,6 +2094,7 @@ fn complete_leader_discussion(
         decision.next.pending_plan = proposed.next.pending_plan;
         decision.events.extend(proposed.events);
         decision.next.leader_discussion[position].proposal = decision.next.pending_plan.clone();
+    }
     let item = &mut decision.next.leader_discussion[position];
     item.reply.clone_from(reply);
     item.error.clone_from(error);
@@ -2496,10 +2527,30 @@ fn record_integration(
         .chain(&task_state.data_depends_on)
         .copied()
         .collect();
+    let completed_predecessors: BTreeSet<AttemptId> = state
+        .attempts
+        .values()
+        .filter(|a| dep_tasks.contains(&a.task_id) && a.status == AttemptStatus::Completed)
+        .filter_map(|a| {
+            let pred = state.attempt_predecessor.get(&a.id)?;
+            state
+                .attempts
+                .get(pred)
+                .is_some_and(|p| p.task_id == a.task_id && p.status == AttemptStatus::Completed)
+                .then_some(*pred)
+        })
+        .collect();
     for dep_attempt in state.attempts.values() {
         if dep_tasks.contains(&dep_attempt.task_id)
             && dep_attempt.status == AttemptStatus::Completed
         {
+            let discarded = state
+                .stale_candidates
+                .get(&dep_attempt.id)
+                .is_some_and(|c| c.reuse == ReuseDecision::Discard);
+            if discarded || completed_predecessors.contains(&dep_attempt.id) {
+                continue;
+            }
             if let Some(val_rec) = state.attempt_validity.get(&dep_attempt.id) {
                 if !val_rec.validity.is_valid() {
                     return Err(DomainError::StaleTarget(format!(
