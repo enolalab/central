@@ -689,3 +689,99 @@ async fn live_workspace_ref_tracks_owned_worktree() {
         .expect("query removed")
         .is_none());
 }
+
+#[tokio::test]
+async fn remove_temp_worktree_rejects_traversal_non_temp_and_symlinked_base() {
+    let tmp = TempDir::new("rm-temp-containment");
+    let (_git, observer) = make_observer(tmp.path());
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write_file(&repo, "file.txt", b"hello\n");
+    let head = commit_all(&repo, "init");
+
+    // (a) Non-temp path (nested under test dir, not a direct child of temp_dir,
+    // plus an invalid non-UUID suffix).
+    let non_temp_base = tmp
+        .path()
+        .join("central-drift-wt-00000000-0000-4000-8000-000000000001");
+    let non_temp_wt = non_temp_base.join("wt");
+    write_file(&non_temp_wt, "sentinel.txt", b"keep-a");
+    assert!(matches!(
+        observer.remove_temp_worktree(&repo, &non_temp_wt).await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(non_temp_wt.join("sentinel.txt").exists());
+
+    let bad_uuid_wt = tmp.path().join("central-drift-wt-not-a-uuid").join("wt");
+    assert!(matches!(
+        observer.remove_temp_worktree(&repo, &bad_uuid_wt).await,
+        Err(AppError::Forbidden(_))
+    ));
+
+    // (b) `<temp_dir>/../outside/central-drift-wt-<uuid>/wt` containing `..`.
+    let traversal_wt = std::env::temp_dir()
+        .join("..")
+        .join("outside")
+        .join("central-drift-wt-00000000-0000-4000-8000-000000000002")
+        .join("wt");
+    assert!(matches!(
+        observer.remove_temp_worktree(&repo, &traversal_wt).await,
+        Err(AppError::Forbidden(_))
+    ));
+
+    // (c) Symlinked `<temp_dir>/central-drift-wt-<uuid>` pointing outside temp_dir.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        struct SymlinkGuard(PathBuf);
+        impl Drop for SymlinkGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let external_target = tmp.path().join("external-target");
+        write_file(&external_target, "wt/sentinel.txt", b"keep-c");
+        let link_name = format!(
+            "central-drift-wt-00000000-0000-4000-8000-{:012x}",
+            std::process::id()
+        );
+        let link_base = std::env::temp_dir().join(link_name);
+        let _ = std::fs::remove_file(&link_base);
+        symlink(&external_target, &link_base).expect("create symlinked base");
+        let _guard = SymlinkGuard(link_base.clone());
+
+        let symlink_wt = link_base.join("wt");
+        assert!(matches!(
+            observer.remove_temp_worktree(&repo, &symlink_wt).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert_eq!(
+            std::fs::read(external_target.join("wt/sentinel.txt")).expect("sentinel intact"),
+            b"keep-c"
+        );
+    }
+
+    // Real temp worktree cleanup removes both `wt` and its `central-drift-wt-<uuid>` parent,
+    // and repeating the removal on the now-missing valid temp path succeeds cleanly.
+    let real_wt = observer
+        .create_temp_detached_worktree(&repo, &head)
+        .await
+        .expect("create real temp wt");
+    let real_base = real_wt.parent().expect("temp wt parent").to_path_buf();
+    assert!(real_wt.exists());
+    assert!(real_base.exists());
+
+    observer
+        .remove_temp_worktree(&repo, &real_wt)
+        .await
+        .expect("remove real temp wt");
+    assert!(!real_wt.exists(), "worktree dir must be removed");
+    assert!(!real_base.exists(), "parent central-drift-wt dir must be removed");
+
+    observer
+        .remove_temp_worktree(&repo, &real_wt)
+        .await
+        .expect("second remove on missing valid temp path is Ok(())");
+}

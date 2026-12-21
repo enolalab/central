@@ -587,32 +587,66 @@ impl WorldObserver for GitWorldObserver {
         repo_root: &Path,
         worktree: &Path,
     ) -> Result<(), AppError> {
-        let Some(base) = worktree.parent() else {
-            return Err(AppError::Forbidden(
+        let reject = || {
+            AppError::Forbidden(
                 "refusing to remove non-temporary drift worktree path".to_string(),
-            ));
+            )
         };
+        if worktree
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(reject());
+        }
+        let Some(base) = worktree.parent() else {
+            return Err(reject());
+        };
+        if base
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(reject());
+        }
         let wt_name = worktree.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let base_name = base.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let temp_root = std::env::temp_dir();
-        let canonical_temp = temp_root.canonicalize().unwrap_or_else(|_| temp_root.clone());
-        let canonical_base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
-        let under_temp =
-            canonical_base.starts_with(&canonical_temp) || base.starts_with(&temp_root);
-        if wt_name != TEMP_WORKTREE_LEAF
-            || !base_name.starts_with(TEMP_WORKTREE_PREFIX)
-            || !under_temp
-        {
-            return Err(AppError::Forbidden(
-                "refusing to remove non-temporary drift worktree path".to_string(),
-            ));
+        let Some(uuid_suffix) = base_name.strip_prefix(TEMP_WORKTREE_PREFIX) else {
+            return Err(reject());
+        };
+        if wt_name != TEMP_WORKTREE_LEAF || uuid::Uuid::parse_str(uuid_suffix).is_err() {
+            return Err(reject());
+        }
+        let base_meta = match std::fs::symlink_metadata(base) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(AppError::Storage(format!(
+                    "cannot inspect temporary drift worktree dir: {err}"
+                )));
+            }
+        };
+        if base_meta.file_type().is_symlink() || !base_meta.file_type().is_dir() {
+            return Err(reject());
+        }
+        let canonical_temp = std::env::temp_dir().canonicalize().map_err(|error| {
+            AppError::Storage(format!("cannot canonicalize temp dir: {error}"))
+        })?;
+        let canonical_base = base.canonicalize().map_err(|error| {
+            AppError::Storage(format!(
+                "cannot canonicalize temporary drift worktree dir: {error}"
+            ))
+        })?;
+        if canonical_base.parent() != Some(canonical_temp.as_path()) {
+            return Err(reject());
         }
         if let Ok(canonical_repo) = paths::canonical_root(repo_root) {
             let _ = self.git.remove_worktree(&canonical_repo, worktree).await;
         }
-        if base.exists() {
-            let _ = std::fs::remove_dir_all(base);
+        match std::fs::remove_dir_all(&canonical_base) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(AppError::Storage(format!(
+                "cannot remove temporary drift worktree dir: {err}"
+            ))),
         }
-        Ok(())
     }
 }
