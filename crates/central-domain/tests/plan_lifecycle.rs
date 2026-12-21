@@ -362,7 +362,11 @@ fn leader_discussion_creates_only_a_pending_plan_until_the_user_approves() {
                 message: "Discuss the export".into(),
                 input: "Conversation context".into(),
             },
-            Command::StartDispatch { attempt },
+            Command::StartDispatch {
+            attempt,
+            base_world: None,
+            declared_scope: Vec::new(),
+        },
             Command::AttemptRunning {
                 attempt,
                 session: central_domain::AttemptSession {
@@ -454,7 +458,11 @@ fn run_discussion_turn(
             message: "Discuss the export".into(),
             input: "Conversation context".into(),
         },
-        Command::StartDispatch { attempt },
+        Command::StartDispatch {
+            attempt,
+            base_world: None,
+            declared_scope: Vec::new(),
+        },
         Command::AttemptRunning {
             attempt,
             session: central_domain::AttemptSession {
@@ -511,7 +519,11 @@ fn revise_turn_supersedes_pending_plan() {
             message: "Drop a task and sharpen the criteria".into(),
             input: "Conversation context".into(),
         },
-        Command::StartDispatch { attempt },
+        Command::StartDispatch {
+            attempt,
+            base_world: None,
+            declared_scope: Vec::new(),
+        },
         Command::AttemptRunning {
             attempt,
             session: central_domain::AttemptSession {

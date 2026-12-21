@@ -129,7 +129,11 @@ fn queue_and_claim(
     decide(
         &queued,
         actor,
-        &Command::StartDispatch { attempt },
+        &Command::StartDispatch {
+            attempt,
+            base_world: None,
+            declared_scope: Vec::new(),
+        },
         support::later(),
     )
     .expect("claim attempt")
@@ -152,6 +156,7 @@ fn record(
             previous_head: "ba5e0000".to_string(),
             new_head: "deadbeef".to_string(),
             check_evidence: vec!["baseline:0".to_string()],
+            candidate_attempts: Vec::new(),
         },
         support::later(),
     )
@@ -255,6 +260,7 @@ fn record_integration_rejects_empty_receipt() {
             previous_head: "ba5e0000".to_string(),
             new_head: String::new(),
             check_evidence: Vec::new(),
+            candidate_attempts: Vec::new(),
         },
         support::later(),
     )

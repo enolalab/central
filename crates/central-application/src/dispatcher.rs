@@ -439,6 +439,8 @@ impl Dispatcher {
                 run_id,
                 Command::StartDispatch {
                     attempt: attempt_id,
+                    base_world: None,
+                    declared_scope: Vec::new(),
                 },
             )
             .await
@@ -587,6 +589,8 @@ impl Dispatcher {
                 run_id,
                 Command::StartDispatch {
                     attempt: attempt_id,
+                    base_world: None,
+                    declared_scope: Vec::new(),
                 },
             )
             .await
@@ -645,6 +649,7 @@ impl Dispatcher {
                 previous_head: report.receipt.previous_head,
                 new_head: report.receipt.new_head,
                 check_evidence: evidence,
+                candidate_attempts: Vec::new(),
             },
         )
         .await

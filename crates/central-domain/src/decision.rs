@@ -2,15 +2,18 @@ use std::collections::BTreeSet;
 
 use crate::revision::content_hash_of;
 use crate::{
-    admission, apply_usage, assess_impact, blocking_dependencies, check_report, covering_attempt,
-    criteria_changed, decide_quality, describe_criteria_impact, inbox, is_confirmed_terminal,
-    live_attempt_count, release_settled_claims, render_input, retry_used, sync_budget_holds,
-    validate_plan, Actor, ActorKind, Admission, AnswerPayload, Attempt, AttemptId, AttemptStatus,
-    Command, CommandEnvelope, ContentHash, DomainError, Effect, Event, HoldReason, InboxEntry,
-    InboxKey, InboxKind, InboxOutcome, InboxStatus, PlanDocumentV1, PlanHash, PlanRevision,
-    PlanStatus, QualityDecision, ReuseBindings, ReuseDecision, RunControl, RunState,
-    StaleCandidate, Task, TaskId, TaskKind, TaskStatus, Timestamp, UsageAuditEntry, VerifySpec,
-    WorkRequest, WorkRole,
+    admission, apply_usage, assess_impact, blocking_dependencies, check_report, classify_drift,
+    covering_attempt, criteria_changed, decide_quality, describe_criteria_impact, inbox,
+    is_confirmed_terminal, live_attempt_count, normalize_path, reevaluate_with_footprint,
+    release_settled_claims, render_input, retry_used, sync_budget_holds, validate_plan, Actor,
+    ActorKind, Admission, AnswerPayload, ApplyProbeSummary, Attempt, AttemptId, AttemptStatus,
+    AttemptValidityRecord, ChangeSource, Command, CommandEnvelope, ContentHash, DomainError,
+    DriftPolicy, DriftReason, Effect, Event, ExecutionValidity, ExternalChange, HoldReason,
+    InboxEntry, InboxKey, InboxKind, InboxOutcome, InboxStatus, PendingStaleRestart,
+    PlanDocumentV1, PlanHash, PlanRevision, PlanStatus, QualityDecision, ResourceFootprint,
+    ReuseBindings, ReuseDecision, RunControl, RunState, StaleCandidate, StaleReason, Task, TaskId,
+    TaskKind, TaskStatus, Timestamp, UsageAuditEntry, VerificationOutcome, VerifySpec, WorkRequest,
+    WorkRole, WorldRevision, WorldSnapshot, MAX_AUTO_RESTARTS_LIMIT, MAX_RECENT_EXTERNAL_CHANGES,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +33,14 @@ fn require_created(state: &RunState) -> Result<(), DomainError> {
 
 fn require_user(actor: &Actor) -> Result<(), DomainError> {
     if actor.kind == ActorKind::User {
+        Ok(())
+    } else {
+        Err(DomainError::Forbidden)
+    }
+}
+
+fn require_system(actor: &Actor) -> Result<(), DomainError> {
+    if actor.kind == ActorKind::System {
         Ok(())
     } else {
         Err(DomainError::Forbidden)
@@ -544,7 +555,11 @@ pub fn decide(
             now,
         ),
 
-        Command::StartDispatch { attempt } => {
+        Command::StartDispatch {
+            attempt,
+            base_world,
+            declared_scope,
+        } => {
             require_user_or_system(actor)?;
             require_created(state)?;
             let attempt_state = state
@@ -563,16 +578,71 @@ pub fn decide(
             if let Some(record) = next.attempts.get_mut(attempt) {
                 record.status = AttemptStatus::Dispatching;
             }
-            Ok(finish(
-                next.clone(),
-                vec![Event::AttemptDispatching {
-                    run_id: next.id,
-                    attempt_id: *attempt,
-                    by: actor.id,
-                    at: now,
-                }],
-                Vec::new(),
-            ))
+            let mut events = vec![Event::AttemptDispatching {
+                run_id: next.id,
+                attempt_id: *attempt,
+                by: actor.id,
+                at: now,
+            }];
+            if is_worker_attempt(&next, *attempt) {
+                if let Some(base) = base_world.clone().or_else(|| next.world_state.clone()) {
+                    let footprint = ResourceFootprint {
+                        declared_scope: declared_scope
+                            .iter()
+                            .map(|s| normalize_path(s))
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                        observed_paths: BTreeSet::new(),
+                    };
+                    let mut validity = if next.world_revision > base.revision
+                        && next.oldest_retained_world_revision > base.revision
+                    {
+                        ExecutionValidity::Uncertain {
+                            reason: DriftReason::UnknownFootprint,
+                            source: ChangeSource::External("history_truncated".to_string()),
+                            drifted_paths: Vec::new(),
+                            detected_at_world: next.world_revision,
+                        }
+                    } else {
+                        ExecutionValidity::Valid
+                    };
+                    for ch in &next.recent_external_changes {
+                        if ch.world_revision > base.revision {
+                            let probe = AttemptValidityRecord {
+                                base_world: base.clone(),
+                                footprint: footprint.clone(),
+                                validity,
+                                auto_cancel_requested: false,
+                            };
+                            validity = classify_drift(&probe, ch, &next.drift_policy);
+                        }
+                    }
+                    if !validity.is_valid() {
+                        let (reason, drifted_paths) =
+                            validity_event_details(&validity, DriftReason::UnknownFootprint);
+                        events.push(Event::AttemptValidityChanged {
+                            run_id: next.id,
+                            attempt_id: *attempt,
+                            from: ExecutionValidity::Valid,
+                            to: validity.clone(),
+                            reason,
+                            drifted_paths,
+                            world_revision: next.world_revision,
+                            at: now,
+                        });
+                    }
+                    next.attempt_validity.insert(
+                        *attempt,
+                        AttemptValidityRecord {
+                            base_world: base,
+                            footprint,
+                            validity,
+                            auto_cancel_requested: false,
+                        },
+                    );
+                }
+            }
+            Ok(finish(next, events, Vec::new()))
         }
 
         Command::AttemptRunning { attempt, session } => {
@@ -944,6 +1014,7 @@ pub fn decide(
             input_hash,
             candidate_hash,
             criteria_hash,
+            candidate_commit,
         } => record_worker_result(
             state,
             actor,
@@ -951,6 +1022,7 @@ pub fn decide(
             input_hash,
             candidate_hash,
             criteria_hash,
+            candidate_commit.as_deref(),
             now,
         ),
         Command::RecordIntegration {
@@ -960,6 +1032,7 @@ pub fn decide(
             previous_head,
             new_head,
             check_evidence,
+            candidate_attempts,
         } => record_integration(
             state,
             actor,
@@ -969,6 +1042,7 @@ pub fn decide(
             previous_head,
             new_head,
             check_evidence,
+            candidate_attempts,
             now,
         ),
         Command::SetRunProfile { role, profile } => {
@@ -1006,7 +1080,827 @@ pub fn decide(
         } => {
             complete_leader_discussion(state, actor, *attempt, reply, proposal.as_ref(), error, now)
         }
+        Command::RecordExternalChange { snapshot, change } => {
+            record_external_change(state, actor, snapshot, change, now)
+        }
+        Command::UpdateAttemptFootprint {
+            attempt,
+            observed_paths,
+        } => update_attempt_footprint(state, actor, *attempt, observed_paths, now),
+        Command::SetDriftPolicy { policy } => set_drift_policy(state, actor, policy, now),
+        Command::RestartStaleAttempt {
+            attempt,
+            new_attempt,
+            handover_input,
+            resources,
+            max_parallel,
+        } => restart_stale_attempt(
+            state,
+            actor,
+            *attempt,
+            *new_attempt,
+            handover_input,
+            resources,
+            *max_parallel,
+            now,
+        ),
+        Command::SettleAttemptCancellation { attempt, cancelled } => {
+            settle_attempt_cancellation(state, actor, *attempt, *cancelled, now)
+        }
+        Command::RecordApplyProbe {
+            attempt,
+            probe,
+            world_revision,
+        } => record_apply_probe(state, actor, *attempt, probe, *world_revision, now),
+        Command::RecordDriftReverification {
+            attempt,
+            world_revision,
+            candidate_hash,
+            candidate_commit,
+            check_evidence,
+        } => record_drift_reverification(
+            state,
+            actor,
+            *attempt,
+            *world_revision,
+            candidate_hash,
+            candidate_commit.as_deref(),
+            check_evidence,
+            now,
+        ),
     }
+}
+
+const MAX_HANDOVER_DOMAIN_BYTES: usize = 100 * 1024;
+
+fn is_worker_attempt(state: &RunState, attempt_id: AttemptId) -> bool {
+    if state.leader_attempts.contains(&attempt_id) {
+        return false;
+    }
+    state
+        .attempts
+        .get(&attempt_id)
+        .and_then(|a| state.tasks.get(&a.task_id))
+        .is_some_and(|t| t.kind != TaskKind::Integration)
+}
+
+fn validity_event_details(
+    validity: &ExecutionValidity,
+    fallback_reason: DriftReason,
+) -> (DriftReason, Vec<String>) {
+    match validity {
+        ExecutionValidity::Stale {
+            reason,
+            drifted_paths,
+            ..
+        }
+        | ExecutionValidity::Uncertain {
+            reason,
+            drifted_paths,
+            ..
+        } => (*reason, drifted_paths.clone()),
+        ExecutionValidity::Valid => (fallback_reason, Vec::new()),
+    }
+}
+
+fn record_external_change(
+    state: &RunState,
+    actor: &Actor,
+    snapshot: &WorldSnapshot,
+    change: &ExternalChange,
+    now: Timestamp,
+) -> Result<Decision, DomainError> {
+    require_system(actor)?;
+    require_created(state)?;
+    let mut next = state.clone();
+    let new_rev = WorldRevision(next.world_revision.0 + 1);
+    next.world_revision = new_rev;
+
+    let mut snap = snapshot.clone();
+    snap.revision = new_rev;
+    next.world_state = Some(snap.clone());
+
+    let mut ch = change.clone();
+    ch.world_revision = new_rev;
+    ch.touched_paths = ch
+        .touched_paths
+        .iter()
+        .map(|p| normalize_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let touched_paths_count = ch.touched_paths.len();
+
+    next.recent_external_changes.push(ch.clone());
+    if next.recent_external_changes.len() > MAX_RECENT_EXTERNAL_CHANGES {
+        let overflow = next.recent_external_changes.len() - MAX_RECENT_EXTERNAL_CHANGES;
+        next.recent_external_changes.drain(0..overflow);
+        if let Some(first) = next.recent_external_changes.first() {
+            next.oldest_retained_world_revision = first.world_revision;
+        }
+    }
+
+    let mut events = vec![Event::WorldStateObserved {
+        run_id: next.id,
+        world_revision: new_rev,
+        source_kind: snap.source_kind,
+        head_ref: snap.head_ref,
+        dirty_fingerprint: snap.dirty_fingerprint,
+        touched_paths_count,
+        at: now,
+    }];
+    let mut effects = Vec::new();
+
+    let attempt_ids: Vec<AttemptId> = next.attempt_validity.keys().copied().collect();
+    for aid in attempt_ids {
+        if !is_worker_attempt(&next, aid) {
+            continue;
+        }
+        let Some((attempt_status, task_id)) = next.attempts.get(&aid).map(|a| (a.status, a.task_id))
+        else {
+            continue;
+        };
+        let Some(task_status) = next.tasks.get(&task_id).map(|t| t.status) else {
+            continue;
+        };
+        let active_eval = matches!(
+            attempt_status,
+            AttemptStatus::Queued
+                | AttemptStatus::Dispatching
+                | AttemptStatus::Running
+                | AttemptStatus::WaitingForApproval
+                | AttemptStatus::WaitingForInput
+        ) || (task_status == TaskStatus::AwaitingVerification
+            && !matches!(attempt_status, AttemptStatus::Failed | AttemptStatus::Cancelled));
+        if !active_eval {
+            continue;
+        }
+
+        let policy = next.drift_policy.clone();
+        let pending_restart = next.pending_stale_restarts.contains_key(&aid);
+        let mut should_cancel = false;
+        if let Some(rec) = next.attempt_validity.get_mut(&aid) {
+            let prev = rec.validity.clone();
+            let updated = classify_drift(rec, &ch, &policy);
+            if updated != prev {
+                let (reason, drifted_paths) =
+                    validity_event_details(&updated, DriftReason::UnknownFootprint);
+                rec.validity = updated.clone();
+                events.push(Event::AttemptValidityChanged {
+                    run_id: next.id,
+                    attempt_id: aid,
+                    from: prev.clone(),
+                    to: updated.clone(),
+                    reason,
+                    drifted_paths,
+                    world_revision: new_rev,
+                    at: now,
+                });
+            }
+            if policy.auto_cancel_on_stale
+                && !prev.is_stale()
+                && rec.validity.is_stale()
+                && !rec.auto_cancel_requested
+                && !pending_restart
+                && matches!(
+                    attempt_status,
+                    AttemptStatus::Dispatching
+                        | AttemptStatus::Running
+                        | AttemptStatus::WaitingForApproval
+                        | AttemptStatus::WaitingForInput
+                )
+            {
+                rec.auto_cancel_requested = true;
+                should_cancel = true;
+            }
+        }
+        if should_cancel {
+            if let Some(attempt) = next.attempts.get_mut(&aid) {
+                attempt.status = AttemptStatus::Reconciling;
+            }
+            effects.push(Effect::CancelAttempt { attempt_id: aid });
+        }
+    }
+
+    Ok(finish(next, events, effects))
+}
+
+fn update_attempt_footprint(
+    state: &RunState,
+    actor: &Actor,
+    attempt: AttemptId,
+    observed_paths: &[String],
+    now: Timestamp,
+) -> Result<Decision, DomainError> {
+    require_system(actor)?;
+    require_created(state)?;
+    if !state.attempts.contains_key(&attempt) {
+        return Err(DomainError::UnknownAttempt(attempt));
+    }
+    let mut next = state.clone();
+    let mut events = Vec::new();
+    let world_rev = next.world_revision;
+    let oldest = next.oldest_retained_world_revision;
+    let policy = next.drift_policy.clone();
+    let recent = next.recent_external_changes.clone();
+    if let Some(rec) = next.attempt_validity.get_mut(&attempt) {
+        let mut added = false;
+        for raw in observed_paths {
+            let norm = normalize_path(raw);
+            if !norm.is_empty() && rec.footprint.observed_paths.insert(norm) {
+                added = true;
+            }
+        }
+        if added && world_rev > rec.base_world.revision {
+            let prev = rec.validity.clone();
+            let updated = reevaluate_with_footprint(rec, &recent, oldest, &policy);
+            if updated != prev {
+                let (fallback_reason, _) =
+                    validity_event_details(&prev, DriftReason::UnknownFootprint);
+                let (reason, drifted_paths) = validity_event_details(&updated, fallback_reason);
+                rec.validity = updated.clone();
+                events.push(Event::AttemptValidityChanged {
+                    run_id: next.id,
+                    attempt_id: attempt,
+                    from: prev,
+                    to: updated,
+                    reason,
+                    drifted_paths,
+                    world_revision: world_rev,
+                    at: now,
+                });
+            }
+        }
+    }
+    Ok(finish(next, events, Vec::new()))
+}
+
+fn set_drift_policy(
+    state: &RunState,
+    actor: &Actor,
+    policy: &DriftPolicy,
+    now: Timestamp,
+) -> Result<Decision, DomainError> {
+    require_user(actor)?;
+    require_created(state)?;
+    if policy.max_auto_restarts_per_task > MAX_AUTO_RESTARTS_LIMIT {
+        return Err(DomainError::InvalidCommand(format!(
+            "max_auto_restarts_per_task ({}) exceeds limit ({MAX_AUTO_RESTARTS_LIMIT})",
+            policy.max_auto_restarts_per_task
+        )));
+    }
+    if policy
+        .global_config_patterns
+        .iter()
+        .any(|p| p.trim().is_empty())
+    {
+        return Err(DomainError::InvalidCommand(
+            "global_config_patterns must not contain empty patterns".to_string(),
+        ));
+    }
+    let mut next = state.clone();
+    next.drift_policy = policy.clone();
+    Ok(finish(
+        next.clone(),
+        vec![Event::DriftPolicySet {
+            run_id: next.id,
+            auto_cancel_on_stale: policy.auto_cancel_on_stale,
+            max_auto_restarts_per_task: policy.max_auto_restarts_per_task,
+            pattern_count: policy.global_config_patterns.len(),
+            by: actor.id,
+            at: now,
+        }],
+        Vec::new(),
+    ))
+}
+
+fn validate_restart_resources(
+    state: &RunState,
+    task: TaskId,
+    resources: &[String],
+    ignored_owner: Option<AttemptId>,
+) -> Result<Vec<String>, DomainError> {
+    let mut seen = BTreeSet::new();
+    let mut trimmed_list = Vec::with_capacity(resources.len());
+    for raw in resources {
+        let key = raw.trim();
+        if key.is_empty() {
+            return Err(DomainError::InvalidCommand(
+                "a resource claim needs a non-empty key".to_string(),
+            ));
+        }
+        if !seen.insert(key) {
+            return Err(DomainError::InvalidCommand(format!(
+                "resource {key} is listed twice for task {task}"
+            )));
+        }
+        if let Some(owner) = state.resource_claims.get(key) {
+            if Some(*owner) != ignored_owner {
+                return Err(DomainError::QueueConflict(format!(
+                    "resource {key} is held by attempt {owner}"
+                )));
+            }
+        }
+        trimmed_list.push(key.to_string());
+    }
+    Ok(trimmed_list)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restart_stale_attempt(
+    state: &RunState,
+    actor: &Actor,
+    attempt: AttemptId,
+    new_attempt: AttemptId,
+    handover_input: &str,
+    resources: &[String],
+    max_parallel: usize,
+    now: Timestamp,
+) -> Result<Decision, DomainError> {
+    require_user(actor)?;
+    require_created(state)?;
+    if handover_input.trim().is_empty() {
+        return Err(DomainError::InvalidCommand(
+            "handover_input must not be empty".to_string(),
+        ));
+    }
+    if handover_input.len() > MAX_HANDOVER_DOMAIN_BYTES {
+        return Err(DomainError::InvalidCommand(format!(
+            "handover_input exceeds {MAX_HANDOVER_DOMAIN_BYTES} bytes"
+        )));
+    }
+    let attempt_rec = state
+        .attempts
+        .get(&attempt)
+        .ok_or(DomainError::UnknownAttempt(attempt))?;
+    let task_id = attempt_rec.task_id;
+    if state.leader_attempts.contains(&attempt) {
+        return Err(DomainError::InvalidCommand(format!(
+            "attempt {attempt} is a leader review and cannot be restarted as stale"
+        )));
+    }
+    let task = state
+        .tasks
+        .get(&task_id)
+        .ok_or(DomainError::UnknownTask(task_id))?;
+    if task.kind == TaskKind::Integration {
+        return Err(DomainError::InvalidCommand(format!(
+            "task {task_id} is an integration task and cannot be restarted as stale"
+        )));
+    }
+    if matches!(task.status, TaskStatus::Succeeded | TaskStatus::Cancelled) {
+        return Err(DomainError::InvalidTransition(format!(
+            "task {task_id} is terminal ({:?})",
+            task.status
+        )));
+    }
+    if state.pending_stale_restarts.contains_key(&attempt) {
+        return Err(DomainError::QueueConflict(format!(
+            "attempt {attempt} already has a pending stale restart"
+        )));
+    }
+    if state.control != RunControl::Running {
+        return Err(DomainError::QueueConflict(format!(
+            "the queue gate is closed while the run is {:?}",
+            state.control
+        )));
+    }
+    if !state.holds.is_empty() {
+        return Err(DomainError::QueueConflict(
+            "the queue gate is closed while the run is held".to_string(),
+        ));
+    }
+    if state.revision_holds.contains(&task_id) {
+        return Err(DomainError::QueueConflict(format!(
+            "task {task_id} is held by a pending revision proposal"
+        )));
+    }
+    let Some(active) = state.active_plan.as_ref() else {
+        return Err(DomainError::QueueConflict(
+            "the run has no active plan".to_string(),
+        ));
+    };
+    if task.plan_hash != *active {
+        return Err(DomainError::QueueConflict(format!(
+            "task {task_id} is bound to a superseded plan"
+        )));
+    }
+    budget_gate(state, WorkRole::Worker, now)?;
+    if state.attempts.contains_key(&new_attempt) {
+        return Err(DomainError::QueueConflict(format!(
+            "attempt {new_attempt} already exists"
+        )));
+    }
+    let blocked = blocking_dependencies(task, state);
+    if !blocked.is_empty() {
+        return Err(DomainError::QueueConflict(format!(
+            "task {task_id} still waits on {} dependencies",
+            blocked.len()
+        )));
+    }
+    let validity_rec = state.attempt_validity.get(&attempt).ok_or_else(|| {
+        DomainError::InvalidTransition(format!("attempt {attempt} has no execution validity record"))
+    })?;
+    if validity_rec.validity.is_valid() {
+        return Err(DomainError::InvalidTransition(format!(
+            "attempt {attempt} is valid and cannot be restarted as stale"
+        )));
+    }
+
+    match attempt_rec.status {
+        AttemptStatus::UnknownOutcome | AttemptStatus::Reconciling | AttemptStatus::Failed => {
+            Err(DomainError::InvalidTransition(format!(
+                "attempt {attempt} is {:?} and cannot be restarted as stale",
+                attempt_rec.status
+            )))
+        }
+        AttemptStatus::Cancelled
+            if !(task.status == TaskStatus::Blocked
+                && state.drift_blocked_tasks.contains(&task_id)
+                && validity_rec.auto_cancel_requested) =>
+        {
+            Err(DomainError::InvalidTransition(format!(
+                "cancelled attempt {attempt} is not awaiting drift unblock"
+            )))
+        }
+        AttemptStatus::Dispatching
+        | AttemptStatus::Running
+        | AttemptStatus::WaitingForApproval
+        | AttemptStatus::WaitingForInput => {
+            let trimmed_resources =
+                validate_restart_resources(state, task_id, resources, Some(attempt))?;
+            let mut next = state.clone();
+            if let Some(rec) = next.attempts.get_mut(&attempt) {
+                rec.status = AttemptStatus::Reconciling;
+            }
+            next.pending_stale_restarts.insert(
+                attempt,
+                PendingStaleRestart {
+                    new_attempt,
+                    handover_input: handover_input.to_string(),
+                    resources: trimmed_resources,
+                    max_parallel,
+                    requested_by: actor.id,
+                },
+            );
+            Ok(finish(
+                next,
+                Vec::new(),
+                vec![Effect::CancelAttempt {
+                    attempt_id: attempt,
+                }],
+            ))
+        }
+        AttemptStatus::Completed | AttemptStatus::Queued | AttemptStatus::Cancelled => {
+            let mut next = state.clone();
+            if attempt_rec.status == AttemptStatus::Queued {
+                if let Some(rec) = next.attempts.get_mut(&attempt) {
+                    rec.status = AttemptStatus::Cancelled;
+                }
+            }
+            release_settled_claims(&mut next);
+            if let Some(covering) = covering_attempt(&next, task_id) {
+                return Err(DomainError::QueueConflict(format!(
+                    "task {task_id} is already covered by attempt {covering}"
+                )));
+            }
+            let trimmed_resources = validate_restart_resources(&next, task_id, resources, None)?;
+            if live_attempt_count(&next) >= max_parallel {
+                return Err(DomainError::QueueConflict(format!(
+                    "the concurrency bound ({max_parallel}) is reached"
+                )));
+            }
+            if let Some(candidate) = next.stale_candidates.get_mut(&attempt) {
+                candidate.reuse = ReuseDecision::Discard;
+            }
+            next.auto_restarts_used.insert(task_id, 0);
+            next.drift_blocked_tasks.remove(&task_id);
+            let plan_hash = task.plan_hash.clone();
+            let profile_id = task.profile_id;
+            if let Some(task_record) = next.tasks.get_mut(&task_id) {
+                task_record.status = TaskStatus::Running;
+            }
+            next.attempts.insert(
+                new_attempt,
+                Attempt {
+                    id: new_attempt,
+                    task_id,
+                    plan_hash,
+                    status: AttemptStatus::Queued,
+                    profile_id,
+                    created_at: now,
+                },
+            );
+            next.attempt_inputs
+                .insert(new_attempt, handover_input.to_string());
+            next.attempt_predecessor.insert(new_attempt, attempt);
+            for key in trimmed_resources {
+                next.resource_claims.insert(key, new_attempt);
+            }
+            let world_revision = next.world_revision;
+            Ok(finish(
+                next.clone(),
+                vec![Event::StaleAttemptRestarted {
+                    run_id: next.id,
+                    task: task_id,
+                    old_attempt: attempt,
+                    new_attempt,
+                    world_revision,
+                    by: actor.id,
+                    at: now,
+                }],
+                Vec::new(),
+            ))
+        }
+    }
+}
+
+fn try_queue_pending_stale_restart(
+    next: &mut RunState,
+    old_attempt: AttemptId,
+    task_id: TaskId,
+    pending: PendingStaleRestart,
+    now: Timestamp,
+) -> Option<Event> {
+    if next.control != RunControl::Running
+        || !next.holds.is_empty()
+        || next.revision_holds.contains(&task_id)
+        || budget_gate(next, WorkRole::Worker, now).is_err()
+        || next.attempts.contains_key(&pending.new_attempt)
+        || pending.handover_input.trim().is_empty()
+    {
+        return None;
+    }
+    let task = next.tasks.get(&task_id)?;
+    let active = next.active_plan.as_ref()?;
+    if task.plan_hash != *active
+        || matches!(task.status, TaskStatus::Succeeded | TaskStatus::Cancelled)
+        || !blocking_dependencies(task, next).is_empty()
+        || covering_attempt(next, task_id).is_some()
+        || live_attempt_count(next) >= pending.max_parallel
+    {
+        return None;
+    }
+    let trimmed_resources =
+        validate_restart_resources(next, task_id, &pending.resources, None).ok()?;
+    let plan_hash = task.plan_hash.clone();
+    let profile_id = task.profile_id;
+    if let Some(candidate) = next.stale_candidates.get_mut(&old_attempt) {
+        candidate.reuse = ReuseDecision::Discard;
+    }
+    next.auto_restarts_used.insert(task_id, 0);
+    next.drift_blocked_tasks.remove(&task_id);
+    if let Some(task_record) = next.tasks.get_mut(&task_id) {
+        task_record.status = TaskStatus::Running;
+    }
+    next.attempts.insert(
+        pending.new_attempt,
+        Attempt {
+            id: pending.new_attempt,
+            task_id,
+            plan_hash,
+            status: AttemptStatus::Queued,
+            profile_id,
+            created_at: now,
+        },
+    );
+    next.attempt_inputs
+        .insert(pending.new_attempt, pending.handover_input);
+    next.attempt_predecessor
+        .insert(pending.new_attempt, old_attempt);
+    for key in trimmed_resources {
+        next.resource_claims.insert(key, pending.new_attempt);
+    }
+    Some(Event::StaleAttemptRestarted {
+        run_id: next.id,
+        task: task_id,
+        old_attempt,
+        new_attempt: pending.new_attempt,
+        world_revision: next.world_revision,
+        by: pending.requested_by,
+        at: now,
+    })
+}
+
+fn settle_attempt_cancellation(
+    state: &RunState,
+    actor: &Actor,
+    attempt: AttemptId,
+    cancelled: bool,
+    now: Timestamp,
+) -> Result<Decision, DomainError> {
+    require_system(actor)?;
+    require_created(state)?;
+    let (prev_status, task_id) = state
+        .attempts
+        .get(&attempt)
+        .map(|rec| (rec.status, rec.task_id))
+        .ok_or(DomainError::UnknownAttempt(attempt))?;
+    let mut next = state.clone();
+    let mut events = Vec::new();
+
+    if cancelled {
+        if !is_confirmed_terminal(prev_status) {
+            if let Some(rec) = next.attempts.get_mut(&attempt) {
+                rec.status = AttemptStatus::Cancelled;
+            }
+            release_settled_claims(&mut next);
+            if let Some(pending) = next.pending_stale_restarts.remove(&attempt) {
+                if let Some(restarted) =
+                    try_queue_pending_stale_restart(&mut next, attempt, task_id, pending, now)
+                {
+                    events.push(restarted);
+                } else {
+                    if let Some(candidate) = next.stale_candidates.get_mut(&attempt) {
+                        candidate.reuse = ReuseDecision::Discard;
+                    }
+                    next.auto_restarts_used.insert(task_id, 0);
+                    next.drift_blocked_tasks.remove(&task_id);
+                    if let Some(task) = next.tasks.get_mut(&task_id) {
+                        if !matches!(task.status, TaskStatus::Succeeded | TaskStatus::Cancelled) {
+                            task.status = TaskStatus::Ready;
+                        }
+                    }
+                    let drifted_paths = next
+                        .attempt_validity
+                        .get(&attempt)
+                        .map(|rec| {
+                            validity_event_details(&rec.validity, DriftReason::DirectPathOverlap).1
+                        })
+                        .unwrap_or_default();
+                    events.push(Event::TaskReopenedForDrift {
+                        run_id: next.id,
+                        task_id,
+                        cancelled_attempt: attempt,
+                        world_revision: next.world_revision,
+                        drifted_paths,
+                        at: now,
+                    });
+                }
+            } else if let Some(val_rec) = next.attempt_validity.get(&attempt).cloned() {
+                if val_rec.auto_cancel_requested {
+                    let used = next.auto_restarts_used.get(&task_id).copied().unwrap_or(0);
+                    let max = next.drift_policy.max_auto_restarts_per_task;
+                    if used < max {
+                        next.auto_restarts_used
+                            .insert(task_id, used.saturating_add(1));
+                        if let Some(task) = next.tasks.get_mut(&task_id) {
+                            if !matches!(task.status, TaskStatus::Succeeded | TaskStatus::Cancelled) {
+                                task.status = TaskStatus::Ready;
+                            }
+                        }
+                        let drifted_paths =
+                            validity_event_details(&val_rec.validity, DriftReason::DirectPathOverlap)
+                                .1;
+                        events.push(Event::TaskReopenedForDrift {
+                            run_id: next.id,
+                            task_id,
+                            cancelled_attempt: attempt,
+                            world_revision: next.world_revision,
+                            drifted_paths,
+                            at: now,
+                        });
+                    } else {
+                        if let Some(task) = next.tasks.get_mut(&task_id) {
+                            if !matches!(task.status, TaskStatus::Succeeded | TaskStatus::Cancelled) {
+                                task.status = TaskStatus::Blocked;
+                            }
+                        }
+                        next.drift_blocked_tasks.insert(task_id);
+                        events.push(Event::TaskDriftAutoRestartCapped {
+                            run_id: next.id,
+                            task_id,
+                            cancelled_attempt: attempt,
+                            world_revision: next.world_revision,
+                            at: now,
+                        });
+                    }
+                }
+            }
+        } else {
+            // Cancel raced with an already-confirmed terminal attempt (e.g.
+            // Completed/Failed): never regress status, drop pending restart.
+            next.pending_stale_restarts.remove(&attempt);
+            release_settled_claims(&mut next);
+        }
+    } else if !is_confirmed_terminal(prev_status) {
+        if let Some(rec) = next.attempts.get_mut(&attempt) {
+            rec.status = AttemptStatus::UnknownOutcome;
+        }
+        next.pending_stale_restarts.remove(&attempt);
+        events.push(Event::AttemptUnknown {
+            run_id: next.id,
+            attempt_id: attempt,
+            by: actor.id,
+            at: now,
+        });
+    } else {
+        next.pending_stale_restarts.remove(&attempt);
+    }
+
+    Ok(finish(next, events, Vec::new()))
+}
+
+fn record_apply_probe(
+    state: &RunState,
+    actor: &Actor,
+    attempt: AttemptId,
+    probe: &ApplyProbeSummary,
+    world_revision: WorldRevision,
+    now: Timestamp,
+) -> Result<Decision, DomainError> {
+    require_system(actor)?;
+    require_created(state)?;
+    let cand = state.stale_candidates.get(&attempt).ok_or_else(|| {
+        DomainError::InvalidTransition(format!("no stale candidate for attempt {attempt}"))
+    })?;
+    if !matches!(cand.reason, StaleReason::ExternalDrift { .. }) {
+        return Err(DomainError::InvalidTransition(format!(
+            "stale candidate for attempt {attempt} is not caused by external drift"
+        )));
+    }
+    let mut next = state.clone();
+    if let Some(record) = next.stale_candidates.get_mut(&attempt) {
+        record.last_probe = Some(probe.clone());
+        record.last_probe_world = Some(world_revision);
+    }
+    Ok(finish(
+        next.clone(),
+        vec![Event::ApplyProbeRecorded {
+            run_id: next.id,
+            attempt_id: attempt,
+            world_revision,
+            probe: probe.clone(),
+            at: now,
+        }],
+        Vec::new(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_drift_reverification(
+    state: &RunState,
+    actor: &Actor,
+    attempt: AttemptId,
+    world_revision: WorldRevision,
+    candidate_hash: &ContentHash,
+    candidate_commit: Option<&str>,
+    check_evidence: &[String],
+    now: Timestamp,
+) -> Result<Decision, DomainError> {
+    require_system(actor)?;
+    require_created(state)?;
+    if world_revision != state.world_revision {
+        return Err(DomainError::StaleTarget(format!(
+            "drift reverification targets world revision {} but current is {}",
+            world_revision.0, state.world_revision.0
+        )));
+    }
+    let cand = state.stale_candidates.get(&attempt).ok_or_else(|| {
+        DomainError::StaleTarget(format!("no stale candidate for attempt {attempt}"))
+    })?;
+    if !matches!(cand.reason, StaleReason::ExternalDrift { .. }) {
+        return Err(DomainError::StaleTarget(format!(
+            "stale candidate for attempt {attempt} is not caused by external drift"
+        )));
+    }
+    let task_id = cand.task_id;
+    let input_hash = cand.input_hash.clone();
+    let criteria_hash = cand.criteria_hash.clone();
+
+    let mut next = state.clone();
+    if let Some(val_rec) = next.attempt_validity.get_mut(&attempt) {
+        val_rec.validity = ExecutionValidity::Valid;
+        if let Some(world) = next.world_state.clone() {
+            val_rec.base_world = world;
+        }
+    }
+    if let Some(record) = next.stale_candidates.get_mut(&attempt) {
+        record.reuse = ReuseDecision::VerifyAgain;
+        if let Some(commit) = candidate_commit {
+            record.candidate_commit = Some(commit.to_string());
+        }
+        record.verified_against = Some(ReuseBindings {
+            input_hash: input_hash.clone(),
+            candidate_hash: candidate_hash.clone(),
+            criteria_hash: criteria_hash.clone(),
+            environment: format!("world:{}", world_revision.0),
+        });
+    }
+    Ok(finish(
+        next.clone(),
+        vec![Event::DriftReverified {
+            run_id: next.id,
+            task_id,
+            attempt_id: attempt,
+            world_revision,
+            input_hash,
+            candidate_hash: candidate_hash.clone(),
+            criteria_hash,
+            check_evidence: check_evidence.to_vec(),
+            at: now,
+        }],
+        Vec::new(),
+    ))
 }
 
 // Discussion attempts intentionally have no task in the task registry.
@@ -1170,7 +2064,6 @@ fn complete_leader_discussion(
         decision.next.pending_plan = proposed.next.pending_plan;
         decision.events.extend(proposed.events);
         decision.next.leader_discussion[position].proposal = decision.next.pending_plan.clone();
-    }
     let item = &mut decision.next.leader_discussion[position];
     item.reply.clone_from(reply);
     item.error.clone_from(error);
@@ -1189,6 +2082,7 @@ fn complete_leader_discussion(
 /// in `AwaitingVerification` and completes the attempt; it never marks
 /// `Succeeded`, and a task that already succeeded on identical bytes
 /// keeps its acceptance (same-bytes re-record is a no-op park).
+#[allow(clippy::too_many_arguments)]
 fn record_worker_result(
     state: &RunState,
     actor: &Actor,
@@ -1196,6 +2090,7 @@ fn record_worker_result(
     input_hash: &ContentHash,
     candidate_hash: &ContentHash,
     criteria_hash: &ContentHash,
+    candidate_commit: Option<&str>,
     now: Timestamp,
 ) -> Result<Decision, DomainError> {
     require_created(state)?;
@@ -1236,11 +2131,17 @@ fn record_worker_result(
     // (`seal_candidate` checks membership before issuing this command);
     // the hashes travel here so the event carries the exact seal.
     let mut next = state.clone();
+    let drifted_validity = next
+        .attempt_validity
+        .get(&attempt)
+        .filter(|rec| !rec.validity.is_valid())
+        .cloned();
     if let Some(record) = next.attempts.get_mut(&attempt) {
         record.status = AttemptStatus::Completed;
     }
     if let Some(task_record) = next.tasks.get_mut(&task_id) {
-        let same_acceptance = task_record.status == TaskStatus::Succeeded
+        let same_acceptance = drifted_validity.is_none()
+            && task_record.status == TaskStatus::Succeeded
             && next
                 .verified_outputs
                 .get(&task_id)
@@ -1255,20 +2156,64 @@ fn record_worker_result(
         }
     }
     release_settled_claims(&mut next);
-    Ok(finish(
-        next.clone(),
-        vec![Event::WorkerResultRecorded {
+    let mut events = vec![Event::WorkerResultRecorded {
+        run_id: next.id,
+        attempt_id: attempt,
+        task: task_id,
+        input_hash: input_hash.clone(),
+        candidate_hash: candidate_hash.clone(),
+        criteria_hash: criteria_hash.clone(),
+        by: actor.id,
+        at: now,
+    }];
+    if let Some(val_rec) = drifted_validity {
+        let base_world = val_rec.base_world.revision;
+        let (detected_at_world, drifted_paths) = match &val_rec.validity {
+            ExecutionValidity::Stale {
+                detected_at_world,
+                drifted_paths,
+                ..
+            }
+            | ExecutionValidity::Uncertain {
+                detected_at_world,
+                drifted_paths,
+                ..
+            } => (*detected_at_world, drifted_paths.clone()),
+            ExecutionValidity::Valid => (base_world, Vec::new()),
+        };
+        let bound_plan = next.attempts[&attempt].plan_hash.clone();
+        next.stale_candidates
+            .entry(attempt)
+            .or_insert_with(|| StaleCandidate {
+                attempt_id: attempt,
+                task_id,
+                bound_plan: bound_plan.clone(),
+                input_hash: input_hash.clone(),
+                candidate_hash: candidate_hash.clone(),
+                criteria_hash: criteria_hash.clone(),
+                environment: format!("world:{}", base_world.0),
+                reuse: ReuseDecision::NeedsAssessment,
+                verified_against: None,
+                reason: StaleReason::ExternalDrift {
+                    base_world,
+                    detected_at_world,
+                    drifted_paths,
+                },
+                candidate_commit: candidate_commit.map(str::to_string),
+                last_probe: None,
+                last_probe_world: None,
+            });
+        events.push(Event::StaleCandidateRecorded {
             run_id: next.id,
             attempt_id: attempt,
             task: task_id,
-            input_hash: input_hash.clone(),
-            candidate_hash: candidate_hash.clone(),
-            criteria_hash: criteria_hash.clone(),
+            bound_plan,
+            candidate: candidate_hash.clone(),
             by: actor.id,
             at: now,
-        }],
-        Vec::new(),
-    ))
+        });
+    }
+    Ok(finish(next, events, Vec::new()))
 }
 
 /// Materialize a task's verify spec. Declared specs win; integration
@@ -1491,6 +2436,7 @@ fn record_integration(
     previous_head: &str,
     new_head: &str,
     check_evidence: &[String],
+    candidate_attempts: &[AttemptId],
     now: Timestamp,
 ) -> Result<Decision, DomainError> {
     require_created(state)?;
@@ -1533,6 +2479,36 @@ fn record_integration(
             "task {task} is {:?}, not an integration task; mechanical promotion is refused",
             task_state.kind
         )));
+    }
+    for cand_attempt in candidate_attempts {
+        if let Some(val_rec) = state.attempt_validity.get(cand_attempt) {
+            if !val_rec.validity.is_valid() {
+                return Err(DomainError::StaleTarget(format!(
+                    "candidate attempt {cand_attempt} is {:?} due to external drift; integration refused",
+                    val_rec.validity
+                )));
+            }
+        }
+    }
+    let dep_tasks: BTreeSet<TaskId> = task_state
+        .depends_on
+        .iter()
+        .chain(&task_state.data_depends_on)
+        .copied()
+        .collect();
+    for dep_attempt in state.attempts.values() {
+        if dep_tasks.contains(&dep_attempt.task_id)
+            && dep_attempt.status == AttemptStatus::Completed
+        {
+            if let Some(val_rec) = state.attempt_validity.get(&dep_attempt.id) {
+                if !val_rec.validity.is_valid() {
+                    return Err(DomainError::StaleTarget(format!(
+                        "dependency task {} completed attempt {} is {:?} due to external drift; integration refused",
+                        dep_attempt.task_id, dep_attempt.id, val_rec.validity
+                    )));
+                }
+            }
+        }
     }
     let mut next = state.clone();
     if let Some(record) = next.attempts.get_mut(&attempt) {
@@ -1886,6 +2862,11 @@ fn assess_reuse_decision(
             ));
         }
         ReuseDecision::ReuseUnchangedEvidence => {
+            if matches!(candidate.reason, StaleReason::ExternalDrift { .. }) {
+                return Err(DomainError::InvalidTransition(format!(
+                    "attempt {attempt} is quarantined for external drift; ReuseUnchangedEvidence is forbidden — use VerifyAgain, Repair, or Discard"
+                )));
+            }
             if !candidate.matches(current) {
                 return Err(DomainError::InvalidCommand(format!(
                     "stale result for task {} has moving bindings; reuse needs VerifyAgain, not a silent accept",
@@ -2023,6 +3004,16 @@ fn submit_verification(
              stale verdict, reverify against the current seal",
             task_state.status,
         )));
+    }
+    if report.outcome == VerificationOutcome::Pass {
+        if let Some(val_rec) = state.attempt_validity.get(&attempt) {
+            if !val_rec.validity.is_valid() {
+                return Err(DomainError::StaleTarget(format!(
+                    "attempt {attempt} is {:?} due to external drift; reverify against the current world before passing",
+                    val_rec.validity
+                )));
+            }
+        }
     }
     check_report(&task_state, report)?;
     check_verifier_independence(state, actor, attempt, report)?;

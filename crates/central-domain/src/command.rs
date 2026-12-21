@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    quality::VerificationReport, ActorId, AnswerPayload, AttemptId, AttemptSession, CommandId,
-    ContentHash, DiscussionIntent, InboxKey, InboxRequest, Observation, PlanDocumentV1, PlanHash,
-    ProfileId, ProfileRole, ReuseBindings, ReuseDecision, Revision, TaskId, Timestamp, UsageLimits,
-    UsageObservation,
+    quality::VerificationReport, ActorId, AnswerPayload, ApplyProbeSummary, AttemptId,
+    AttemptSession, CommandId, ContentHash, DiscussionIntent, DriftPolicy, ExternalChange,
+    InboxKey, InboxRequest, Observation, PlanDocumentV1, PlanHash, ProfileId, ProfileRole,
+    ReuseBindings, ReuseDecision, Revision, TaskId, Timestamp, UsageLimits, UsageObservation,
+    WorldRevision, WorldSnapshot,
 };
 
 /// Internal identity kind. The actor is derived from auth/session mapping,
@@ -102,6 +103,10 @@ pub enum Command {
     /// instead of silently duplicating the send.
     StartDispatch {
         attempt: AttemptId,
+        #[serde(default)]
+        base_world: Option<WorldSnapshot>,
+        #[serde(default)]
+        declared_scope: Vec<String>,
     },
     /// The harness accepted the turn: the attempt is running and bound
     /// to the reported session for later reconciliation.
@@ -260,6 +265,8 @@ pub enum Command {
         input_hash: ContentHash,
         candidate_hash: ContentHash,
         criteria_hash: ContentHash,
+        #[serde(default)]
+        candidate_commit: Option<String>,
     },
     /// Durably record one mechanical Git integration (P3/T5): the good
     /// ref moved to `new_head` by compare-and-swap from `previous_head`
@@ -280,6 +287,8 @@ pub enum Command {
         previous_head: String,
         new_head: String,
         check_evidence: Vec<String>,
+        #[serde(default)]
+        candidate_attempts: Vec<AttemptId>,
     },
     /// Set (or clear, with `None`) the run-wide profile for one agent
     /// role. Worker attempts without a pinned profile resolve through
@@ -328,6 +337,54 @@ pub enum Command {
         reply: Option<String>,
         proposal: Option<PlanDocumentV1>,
         error: Option<String>,
+    },
+    /// Record an observed external repository change and reclassify all
+    /// eligible worker attempts. System only.
+    RecordExternalChange {
+        snapshot: WorldSnapshot,
+        change: ExternalChange,
+    },
+    /// Append normalized observed paths to a worker attempt's footprint and
+    /// re-evaluate its execution validity. System only.
+    UpdateAttemptFootprint {
+        attempt: AttemptId,
+        observed_paths: Vec<String>,
+    },
+    /// Configure the run's external-drift cancellation and config-pattern policy.
+    /// User only.
+    SetDriftPolicy {
+        policy: DriftPolicy,
+    },
+    /// Manually restart a stale or uncertain worker attempt (or unblock a
+    /// drift-capped task). User only.
+    RestartStaleAttempt {
+        attempt: AttemptId,
+        new_attempt: AttemptId,
+        handover_input: String,
+        resources: Vec<String>,
+        max_parallel: usize,
+    },
+    /// Commit the settlement of an `Effect::CancelAttempt` outbox intent.
+    /// System only; `cancelled: true` never rolls back cancellation.
+    SettleAttemptCancellation {
+        attempt: AttemptId,
+        cancelled: bool,
+    },
+    /// Record the result of probing whether a drifted candidate applies cleanly
+    /// to the current world. System only.
+    RecordApplyProbe {
+        attempt: AttemptId,
+        probe: ApplyProbeSummary,
+        world_revision: WorldRevision,
+    },
+    /// Mark a drifted stale candidate re-verified against the current world
+    /// revision so `SubmitVerification(Pass)` can conclude. System only.
+    RecordDriftReverification {
+        attempt: AttemptId,
+        world_revision: WorldRevision,
+        candidate_hash: ContentHash,
+        candidate_commit: Option<String>,
+        check_evidence: Vec<String>,
     },
 }
 

@@ -465,7 +465,14 @@ impl Harness {
             },
         )
         .await;
-        self.execute(system(), Command::StartDispatch { attempt })
+        self.execute(
+            system(),
+            Command::StartDispatch {
+                attempt,
+                base_world: None,
+                declared_scope: Vec::new(),
+            },
+        )
             .await;
         self.execute(
             system(),

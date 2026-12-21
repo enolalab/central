@@ -651,7 +651,15 @@ async fn terminal_attempts_do_not_block_recovery_queue() {
         )
         .await;
     harness
-        .execute_on(run, system(), Command::StartDispatch { attempt: first })
+        .execute_on(
+            run,
+            system(),
+            Command::StartDispatch {
+                attempt: first,
+                base_world: None,
+                declared_scope: Vec::new(),
+            },
+        )
         .await;
     harness
         .execute_on(run, system(), Command::AttemptFailed { attempt: first })

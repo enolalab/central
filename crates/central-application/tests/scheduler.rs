@@ -1384,6 +1384,7 @@ async fn scheduler_auto_integrates_verified_work() {
                 input_hash: input_hash.clone(),
                 candidate_hash: candidate.clone(),
                 criteria_hash: criteria.clone(),
+                candidate_commit: None,
             },
         )
         .await;

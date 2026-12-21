@@ -121,6 +121,7 @@ pub async fn post_results(
             input_hash: seal.input_hash.clone(),
             candidate_hash: seal.candidate_hash.clone(),
             criteria_hash: seal.criteria_hash.clone(),
+            candidate_commit: None,
         },
     };
     let receipt = runtime_for(&state, run_id)

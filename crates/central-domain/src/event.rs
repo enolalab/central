@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    quality::QualityDecision, revision::ReuseDecision, ActorId, AttemptId, ContentHash, InboxKind,
-    InboxOutcome, PlanHash, ProfileId, ProfileRole, RunId, TaskId, Timestamp, VerificationOutcome,
+    quality::QualityDecision, revision::ReuseDecision, ActorId, ApplyProbeSummary, AttemptId,
+    ContentHash, DriftReason, ExecutionValidity, InboxKind, InboxOutcome, PlanHash, ProfileId,
+    ProfileRole, RunId, TaskId, Timestamp, VerificationOutcome, WorldRevision,
 };
 
 /// Default for [`Event::VerificationDisputed::decision`] when decoding
@@ -11,6 +12,10 @@ use crate::{
 /// what the code that wrote them meant. (P4 replay-compat ledger item.)
 fn default_disputed_decision() -> QualityDecision {
     QualityDecision::Disputed
+}
+
+fn default_content_hash() -> ContentHash {
+    ContentHash::from_hex("")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +316,87 @@ pub enum Event {
         by: ActorId,
         at: Timestamp,
     },
+    /// External repository world state advanced to `world_revision`.
+    WorldStateObserved {
+        run_id: RunId,
+        world_revision: WorldRevision,
+        source_kind: String,
+        head_ref: String,
+        dirty_fingerprint: String,
+        touched_paths_count: usize,
+        at: Timestamp,
+    },
+    /// A worker attempt's execution validity transitioned.
+    AttemptValidityChanged {
+        run_id: RunId,
+        attempt_id: AttemptId,
+        from: ExecutionValidity,
+        to: ExecutionValidity,
+        reason: DriftReason,
+        drifted_paths: Vec<String>,
+        world_revision: WorldRevision,
+        at: Timestamp,
+    },
+    /// The run's drift policy was updated by the user.
+    DriftPolicySet {
+        run_id: RunId,
+        auto_cancel_on_stale: bool,
+        max_auto_restarts_per_task: u8,
+        pattern_count: usize,
+        by: ActorId,
+        at: Timestamp,
+    },
+    /// A stale or uncertain attempt was restarted with a fresh queued attempt.
+    StaleAttemptRestarted {
+        run_id: RunId,
+        task: TaskId,
+        old_attempt: AttemptId,
+        new_attempt: AttemptId,
+        world_revision: WorldRevision,
+        by: ActorId,
+        at: Timestamp,
+    },
+    /// A task whose stale attempt was cancelled reopened as `Ready` for a
+    /// clean retry on the current world.
+    TaskReopenedForDrift {
+        run_id: RunId,
+        task_id: TaskId,
+        cancelled_attempt: AttemptId,
+        world_revision: WorldRevision,
+        drifted_paths: Vec<String>,
+        at: Timestamp,
+    },
+    /// Auto-restart cap reached after a drift-driven cancellation; task is
+    /// parked `Blocked` and added to `drift_blocked_tasks`.
+    TaskDriftAutoRestartCapped {
+        run_id: RunId,
+        task_id: TaskId,
+        cancelled_attempt: AttemptId,
+        world_revision: WorldRevision,
+        at: Timestamp,
+    },
+    /// A clean-apply probe outcome was recorded for a drifted stale candidate.
+    ApplyProbeRecorded {
+        run_id: RunId,
+        attempt_id: AttemptId,
+        world_revision: WorldRevision,
+        probe: ApplyProbeSummary,
+        at: Timestamp,
+    },
+    /// A drifted stale candidate was re-verified against `world_revision`.
+    DriftReverified {
+        run_id: RunId,
+        task_id: TaskId,
+        attempt_id: AttemptId,
+        world_revision: WorldRevision,
+        #[serde(default = "default_content_hash")]
+        input_hash: ContentHash,
+        candidate_hash: ContentHash,
+        #[serde(default = "default_content_hash")]
+        criteria_hash: ContentHash,
+        check_evidence: Vec<String>,
+        at: Timestamp,
+    },
 }
 
 impl Event {
@@ -349,7 +435,15 @@ impl Event {
             | Self::ReuseAssessed { run_id, .. }
             | Self::WorkerResultRecorded { run_id, .. }
             | Self::IntegrationPromoted { run_id, .. }
-            | Self::RunProfileSet { run_id, .. } => *run_id,
+            | Self::RunProfileSet { run_id, .. }
+            | Self::WorldStateObserved { run_id, .. }
+            | Self::AttemptValidityChanged { run_id, .. }
+            | Self::DriftPolicySet { run_id, .. }
+            | Self::StaleAttemptRestarted { run_id, .. }
+            | Self::TaskReopenedForDrift { run_id, .. }
+            | Self::TaskDriftAutoRestartCapped { run_id, .. }
+            | Self::ApplyProbeRecorded { run_id, .. }
+            | Self::DriftReverified { run_id, .. } => *run_id,
         }
     }
 
@@ -388,7 +482,15 @@ impl Event {
             | Self::ReuseAssessed { at, .. }
             | Self::WorkerResultRecorded { at, .. }
             | Self::IntegrationPromoted { at, .. }
-            | Self::RunProfileSet { at, .. } => *at,
+            | Self::RunProfileSet { at, .. }
+            | Self::WorldStateObserved { at, .. }
+            | Self::AttemptValidityChanged { at, .. }
+            | Self::DriftPolicySet { at, .. }
+            | Self::StaleAttemptRestarted { at, .. }
+            | Self::TaskReopenedForDrift { at, .. }
+            | Self::TaskDriftAutoRestartCapped { at, .. }
+            | Self::ApplyProbeRecorded { at, .. }
+            | Self::DriftReverified { at, .. } => *at,
         }
     }
 }
