@@ -21,7 +21,9 @@ use central_domain::{
     VerifySpec, WorldRevision, WorldSnapshot,
 };
 use central_infrastructure::storage::DuckDbStore;
-use central_server::scan::{drift_pass, tick_all_with_drift, ScanConfig, DIRTY_DEBOUNCE};
+use central_server::scan::{
+    drift_pass, next_dirty_delay, tick_all_with_drift, ScanConfig, DIRTY_DEBOUNCE,
+};
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -858,5 +860,185 @@ async fn transient_git_index_lock_error_skips_tick_without_failing_run() {
     assert_eq!(
         h.load(run_locked).await.world_state.expect("ws").head_ref,
         HEAD_C
+    );
+}
+
+#[tokio::test]
+async fn pausing_run_mid_debounce_prunes_pending_dirty_entry() {
+    let h = Harness::new("prune-paused");
+    let repo = PathBuf::from("/tmp/fake-repo-prune-paused");
+    let run_id = RunId::from_u128(30);
+    h.seed_run(
+        run_id,
+        &repo,
+        RunControl::Running,
+        TaskStatus::Running,
+        Some(AttemptStatus::Running),
+        HEAD_A,
+        "clean",
+    )
+    .await;
+
+    let observer = Arc::new(FakeWorldObserver::new());
+    observer.set_snapshot(&repo, HEAD_A, "dirty-1", &[("src/lib.rs", "d1")]);
+    let observer_dyn: Arc<dyn WorldObserver> = Arc::clone(&observer) as Arc<dyn WorldObserver>;
+    let clock: Arc<dyn Clock> = Arc::clone(&h.clock) as Arc<dyn Clock>;
+    let ids: Arc<dyn IdSource> = Arc::clone(&h.ids) as Arc<dyn IdSource>;
+    let mut pending = HashMap::new();
+    let t0 = Instant::now();
+
+    assert_eq!(
+        drift_pass(
+            &h.store,
+            &clock,
+            &ids,
+            &h.agent,
+            &h.actor,
+            &observer_dyn,
+            None,
+            &mut pending,
+            t0,
+        )
+        .await,
+        0
+    );
+    assert!(pending.contains_key(&repo));
+
+    // Pause the run before DIRTY_DEBOUNCE elapses; next drift_pass must prune
+    // the orphaned pending_dirty entry instead of leaving dirty_due stuck true.
+    let mut state = h.load(run_id).await;
+    let rev = state.revision;
+    state.control = RunControl::Paused;
+    h.store
+        .replace_state(&state, rev)
+        .await
+        .expect("pause run");
+
+    assert_eq!(
+        drift_pass(
+            &h.store,
+            &clock,
+            &ids,
+            &h.agent,
+            &h.actor,
+            &observer_dyn,
+            None,
+            &mut pending,
+            t0 + Duration::from_secs(3),
+        )
+        .await,
+        0
+    );
+    assert!(
+        pending.is_empty(),
+        "orphaned pending_dirty entry must be pruned once repo has no eligible runs"
+    );
+    assert_eq!(
+        next_dirty_delay(&pending, Duration::from_secs(5), t0 + Duration::from_secs(3)),
+        Duration::from_secs(5)
+    );
+}
+
+#[tokio::test]
+async fn transient_error_after_debounce_deadline_backs_off_instead_of_spinning() {
+    let h = Harness::new("backoff-overdue");
+    let repo = PathBuf::from("/tmp/fake-repo-backoff");
+    let run_id = RunId::from_u128(31);
+    h.seed_run(
+        run_id,
+        &repo,
+        RunControl::Running,
+        TaskStatus::Running,
+        Some(AttemptStatus::Running),
+        HEAD_A,
+        "clean",
+    )
+    .await;
+
+    let observer = Arc::new(FakeWorldObserver::new());
+    observer.set_snapshot(&repo, HEAD_A, "dirty-1", &[("src/lib.rs", "d1")]);
+    let observer_dyn: Arc<dyn WorldObserver> = Arc::clone(&observer) as Arc<dyn WorldObserver>;
+    let clock: Arc<dyn Clock> = Arc::clone(&h.clock) as Arc<dyn Clock>;
+    let ids: Arc<dyn IdSource> = Arc::clone(&h.ids) as Arc<dyn IdSource>;
+    let mut pending = HashMap::new();
+    let t0 = Instant::now();
+
+    // First sighting arms the 2s debounce window.
+    assert_eq!(
+        drift_pass(
+            &h.store,
+            &clock,
+            &ids,
+            &h.agent,
+            &h.actor,
+            &observer_dyn,
+            None,
+            &mut pending,
+            t0,
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        next_dirty_delay(&pending, Duration::from_secs(5), t0),
+        DIRTY_DEBOUNCE
+    );
+
+    // Transient index.lock arrives after DIRTY_DEBOUNCE has elapsed: the retry
+    // timestamp must bump forward so the scan loop backs off instead of 1ms spin.
+    let t_fail = t0 + Duration::from_millis(2500);
+    observer.set_error(
+        &repo,
+        AppError::Storage(
+            "git status failed: fatal: Unable to create '.git/index.lock': File exists.".into(),
+        ),
+    );
+    assert_eq!(
+        drift_pass(
+            &h.store,
+            &clock,
+            &ids,
+            &h.agent,
+            &h.actor,
+            &observer_dyn,
+            None,
+            &mut pending,
+            t_fail,
+        )
+        .await,
+        0
+    );
+    let (_, bumped_at) = pending.get(&repo).expect("pending entry retained");
+    assert_eq!(*bumped_at, t_fail);
+    let delay = next_dirty_delay(&pending, Duration::from_secs(5), t_fail);
+    assert_eq!(delay, DIRTY_DEBOUNCE, "must back off instead of 1ms spin");
+    assert!(delay > Duration::from_millis(1));
+    assert_eq!(h.load(run_id).await.control, RunControl::Running);
+
+    // Once the lock clears and the backed-off window elapses, drift commits.
+    observer.set_snapshot(&repo, HEAD_A, "dirty-1", &[("src/lib.rs", "d1")]);
+    assert_eq!(
+        drift_pass(
+            &h.store,
+            &clock,
+            &ids,
+            &h.agent,
+            &h.actor,
+            &observer_dyn,
+            None,
+            &mut pending,
+            t_fail + DIRTY_DEBOUNCE,
+        )
+        .await,
+        1
+    );
+    assert!(pending.is_empty());
+    assert_eq!(
+        h.load(run_id)
+            .await
+            .world_state
+            .expect("ws")
+            .dirty_fingerprint,
+        "dirty-1"
     );
 }

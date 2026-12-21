@@ -214,6 +214,7 @@ pub async fn drift_pass(
         }
     };
     let now = clock.now();
+    let mut eligible_repos: HashSet<PathBuf> = HashSet::new();
     let mut observed_cache: HashMap<PathBuf, Option<ObservedWorld>> = HashMap::new();
     let mut repos_dirty_ready: HashMap<PathBuf, bool> = HashMap::new();
     let mut repos_dirty_waiting: HashSet<PathBuf> = HashSet::new();
@@ -233,6 +234,7 @@ pub async fn drift_pass(
             continue;
         }
         let repo_path = PathBuf::from(&state.repository);
+        eligible_repos.insert(repo_path.clone());
         let runtime = Runtime::new(
             Arc::clone(store),
             Arc::clone(clock),
@@ -261,6 +263,7 @@ pub async fn drift_pass(
             let result = match observer.observe_snapshot(&repo_path, now).await {
                 Ok(observed) => Some(observed),
                 Err(error) => {
+                    bump_overdue_dirty_retry(pending_dirty, &repo_path, now_instant);
                     log_drift_error("observe", &repo_path, &error);
                     None
                 }
@@ -326,6 +329,7 @@ pub async fn drift_pass(
             Ok(None) => {}
             Err(error) => {
                 if source == ChangeSource::WorkingTreeDirty {
+                    bump_overdue_dirty_retry(pending_dirty, &repo_path, now_instant);
                     repos_dirty_waiting.insert(repo_path.clone());
                 }
                 log_drift_error("record change", &repo_path, &error);
@@ -338,7 +342,38 @@ pub async fn drift_pass(
             pending_dirty.remove(&repo);
         }
     }
+    pending_dirty.retain(|repo, _| eligible_repos.contains(repo));
     committed
+}
+
+fn bump_overdue_dirty_retry(
+    pending_dirty: &mut HashMap<PathBuf, (ObservedWorld, Instant)>,
+    repo_path: &Path,
+    now_instant: Instant,
+) {
+    if let Some((_, first_seen)) = pending_dirty.get_mut(repo_path) {
+        if now_instant.saturating_duration_since(*first_seen) >= DIRTY_DEBOUNCE {
+            *first_seen = now_instant;
+        }
+    }
+}
+
+/// Compute the scan-loop sleep duration, clamping `base_delay` to the earliest
+/// pending dirty-debounce deadline without spinning below `1ms`.
+pub fn next_dirty_delay(
+    pending_dirty: &HashMap<PathBuf, (ObservedWorld, Instant)>,
+    base_delay: Duration,
+    now: Instant,
+) -> Duration {
+    let Some(earliest_due) = pending_dirty
+        .values()
+        .map(|(_, first_seen)| *first_seen + DIRTY_DEBOUNCE)
+        .min()
+    else {
+        return base_delay;
+    };
+    let remaining = earliest_due.saturating_duration_since(now);
+    base_delay.min(remaining.max(Duration::from_millis(1)))
 }
 
 /// One scan pass over every known run. Returns `(ticked, sent, unknown)`.
@@ -507,15 +542,7 @@ pub fn spawn_scan_loop(
         let mut pending_dirty: HashMap<PathBuf, (ObservedWorld, Instant)> = HashMap::new();
         let interval = Duration::from_millis(config.interval_ms.max(1));
         loop {
-            let mut delay = interval;
-            if let Some(earliest_due) = pending_dirty
-                .values()
-                .map(|(_, first_seen)| *first_seen + DIRTY_DEBOUNCE)
-                .min()
-            {
-                let remaining = earliest_due.saturating_duration_since(Instant::now());
-                delay = delay.min(remaining.max(Duration::from_millis(1)));
-            }
+            let delay = next_dirty_delay(&pending_dirty, interval, Instant::now());
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = notify.notified() => {}
