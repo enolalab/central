@@ -15,6 +15,14 @@ use central_application::contracts::AppError;
 /// repos deserve an explicit failure over an unbounded hang.
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Raw output from one argv-only git invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitOutput {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
 /// Git bound to one owned empty hooks directory. The directory is created by
 /// the caller (the manager owns it under its state root); it must exist,
 /// be a directory, and stay empty so no hook ever runs.
@@ -49,10 +57,10 @@ impl Git {
         Ok(Self { hooks_dir })
     }
 
-    /// Run `git -c core.hooksPath=<owned-empty> <args>` in `repo`, argv-only.
-    /// Stdout is returned trimmed; failure and timeout report stderr without
-    /// spawning anything else. No shell, no global config mutation.
-    pub async fn run(&self, repo: &Path, args: &[&str]) -> Result<String, AppError> {
+    /// Run `git -c core.hooksPath=<owned-empty> <args>` in `repo`, argv-only,
+    /// preserving raw stdout bytes (no `.trim()`) and stdout on non-zero exit
+    /// codes. Same owned empty hooks dir, env, and 60s timeout as [`Git::run`].
+    pub async fn run_raw(&self, repo: &Path, args: &[&str]) -> Result<GitOutput, AppError> {
         let hooks = self.hooks_dir.to_string_lossy().into_owned();
         let hooks_flag = format!("core.hooksPath={hooks}");
         let mut command = tokio::process::Command::new("git");
@@ -72,28 +80,44 @@ impl Git {
         })?;
         let mut stdout = child.stdout.take();
         let mut stderr = child.stderr.take();
-        let status = tokio::time::timeout(GIT_TIMEOUT, child.wait())
-            .await
-            .map_err(|_| {
-                AppError::Transport(format!(
-                    "git {} timed out after {}s; child killed",
-                    args.join(" "),
-                    GIT_TIMEOUT.as_secs()
-                ))
-            })?
-            .map_err(|error| {
-                AppError::Transport(format!("git {} failed to report: {error}", args.join(" ")))
-            })?;
-        let out_bytes = drain(&mut stdout).await?;
-        let err_bytes = drain(&mut stderr).await?;
-        if !status.success() {
+        // Drain stdout/stderr concurrently with `wait` so outputs larger than
+        // the OS pipe buffer never deadlock the child.
+        let (status, out_bytes, err_bytes) = tokio::time::timeout(GIT_TIMEOUT, async {
+            let status_fut = async {
+                child.wait().await.map_err(|error| {
+                    AppError::Transport(format!("git {} failed to report: {error}", args.join(" ")))
+                })
+            };
+            tokio::try_join!(status_fut, drain(&mut stdout), drain(&mut stderr))
+        })
+        .await
+        .map_err(|_| {
+            AppError::Transport(format!(
+                "git {} timed out after {}s; child killed",
+                args.join(" "),
+                GIT_TIMEOUT.as_secs()
+            ))
+        })??;
+        Ok(GitOutput {
+            exit_code: status.code().unwrap_or(-1),
+            stdout: out_bytes,
+            stderr: String::from_utf8_lossy(&err_bytes).trim().to_string(),
+        })
+    }
+
+    /// Run `git -c core.hooksPath=<owned-empty> <args>` in `repo`, argv-only.
+    /// Stdout is returned trimmed; failure and timeout report stderr without
+    /// spawning anything else. No shell, no global config mutation.
+    pub async fn run(&self, repo: &Path, args: &[&str]) -> Result<String, AppError> {
+        let output = self.run_raw(repo, args).await?;
+        if output.exit_code != 0 {
             return Err(AppError::Storage(format!(
                 "git {} failed: {}",
                 args.join(" "),
-                String::from_utf8_lossy(&err_bytes).trim()
+                output.stderr
             )));
         }
-        Ok(String::from_utf8_lossy(&out_bytes).trim().to_string())
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
     /// Resolve `rev` to a commit SHA (`rev^{commit}`), refusing non-commits.

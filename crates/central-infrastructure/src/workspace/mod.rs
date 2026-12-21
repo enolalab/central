@@ -12,10 +12,12 @@
 //! after passing baseline + affected + acceptance checks.
 
 pub mod git;
+pub mod git_observer;
 pub mod integration;
 pub mod paths;
 
 pub use git::Git;
+pub use git_observer::GitWorldObserver;
 pub use integration::run_integration_checks;
 pub use paths::{canonical_root, contained_path};
 
@@ -835,6 +837,18 @@ impl WorkspaceManager for GitWorkspaceManager {
 
     async fn seal_live(&self, attempt: AttemptId) -> Result<CandidateRef, AppError> {
         GitWorkspaceManager::seal_live(self, attempt).await
+    }
+
+    async fn live_workspace_ref(
+        &self,
+        attempt: AttemptId,
+    ) -> Result<Option<WorkspaceRef>, AppError> {
+        let live = Self::lock(&self.live)?;
+        Ok(live.get(&attempt).map(|entry| WorkspaceRef {
+            attempt_id: attempt,
+            worktree: entry.worktree.to_string_lossy().into_owned(),
+            base_commit: entry.base_commit.clone(),
+        }))
     }
 }
 
