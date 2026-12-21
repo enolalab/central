@@ -317,7 +317,8 @@ fn attempt_resources(run_state: &RunState, attempt: AttemptId) -> Vec<String> {
     run_state
         .resource_claims
         .iter()
-        .filter_map(|(key, owner)| (*owner == attempt).then(|| key.clone()))
+        .filter(|(_, owner)| **owner == attempt)
+        .map(|(key, _)| key.clone())
         .collect()
 }
 

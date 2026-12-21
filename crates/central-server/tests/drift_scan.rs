@@ -260,6 +260,7 @@ impl Harness {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn seed_run(
         &self,
         run_id: RunId,
