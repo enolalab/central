@@ -47,6 +47,9 @@ pub async fn post_sync(
     )
     .await
     .map_err(app_error_response)?;
+    state
+        .drift_urgent
+        .store(true, std::sync::atomic::Ordering::Release);
     state.scan_notify.notify_one();
     Ok(Json(serde_json::json!({
         "status": "queued",

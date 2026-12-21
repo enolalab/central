@@ -84,6 +84,11 @@ pub struct AppState {
     /// seals and integration live here. Shared with the scan loop so
     /// dispatches for synced repos get real worktrees.
     pub workspace: Arc<central_infrastructure::workspace::GitWorkspaceManager>,
+    /// Read-only Git observer for external drift detection (None in isolated unit tests).
+    pub world_observer: Option<Arc<dyn central_application::ports::WorldObserver>>,
+    /// Urgent drift wake flag set on `SiblingPromotion` and `POST /v1/runs/{id}/sync`
+    /// so `scan::drift_pass` bypasses the 5s `should_tick` gate.
+    pub drift_urgent: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub fn router(state: AppState) -> Router {

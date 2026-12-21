@@ -723,6 +723,8 @@ async fn resume_dispatch_failure_is_caller_visible_over_http() {
             central_infrastructure::workspace::GitWorkspaceManager::open(&dir)
                 .expect("test workspace manager"),
         ),
+        world_observer: None,
+        drift_urgent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -945,6 +947,8 @@ async fn history_reads_use_bounded_store_fetches() {
             central_infrastructure::workspace::GitWorkspaceManager::open(&dir)
                 .expect("test workspace manager"),
         ),
+        world_observer: None,
+        drift_urgent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

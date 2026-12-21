@@ -12,20 +12,31 @@
 //!
 //! [`scan_notify`]: crate::http::AppState::scan_notify
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use central_application::contracts::AppError;
 use central_application::inbox::SecretVault;
-use central_application::ports::{AgentGateway, Clock, IdSource, Store};
+use central_application::ports::workspace::WorkspaceManager;
+use central_application::ports::{AgentGateway, Clock, IdSource, ObservedWorld, Store, WorldObserver};
+use central_application::redaction::redact_text;
 use central_application::scheduler::{Scheduler, SchedulerConfig};
+use central_application::validity::{record_external_change_if_drifted, refresh_attempt_footprint};
+use central_application::Runtime;
 use central_domain::{
-    Actor, AttemptId, ContentHash, ResolvedProfile, RunControl, RunId, RunState, Task, Timestamp,
+    Actor, Attempt, AttemptId, AttemptStatus, ChangeSource, ContentHash, ResolvedProfile,
+    RunControl, RunId, RunState, Task, TaskStatus, Timestamp,
 };
 use tokio::sync::Notify;
 
 /// Poll cadence for the daemon scan loop, in milliseconds.
 pub const DEFAULT_SCAN_MS: u64 = 5_000;
+
+/// Stability window required before committing a `WorkingTreeDirty` drift change.
+pub const DIRTY_DEBOUNCE: Duration = Duration::from_secs(2);
 
 /// Profile the scan loop dispatches with under `--fake-agent` only: the
 /// deterministic low model the fake harness serves. Production resolves
@@ -111,8 +122,14 @@ fn scheduler_for(
     actor: &Actor,
     config: &ScanConfig,
     secrets: &Arc<SecretVault>,
-    workspace: Option<Arc<dyn central_application::ports::workspace::WorkspaceManager>>,
-) -> Result<Scheduler, central_application::contracts::AppError> {
+    workspace: Option<Arc<dyn WorkspaceManager>>,
+    world_observer: Option<Arc<dyn WorldObserver>>,
+    drift_urgent: Option<Arc<AtomicBool>>,
+    scan_notify: Option<Arc<Notify>>,
+) -> Result<Scheduler, AppError> {
+    let notify_cb = scan_notify.map(|notify| {
+        Arc::new(move || notify.notify_one()) as Arc<dyn Fn() + Send + Sync>
+    });
     Ok(Scheduler::new(
         Arc::clone(store),
         Arc::clone(clock),
@@ -123,7 +140,205 @@ fn scheduler_for(
         actor.clone(),
     )?
     .with_secrets(Arc::clone(secrets))
-    .with_workspace(workspace))
+    .with_workspace(workspace)
+    .with_world_observer(world_observer)
+    .with_drift_urgent(drift_urgent)
+    .with_scan_notify(notify_cb))
+}
+
+fn is_live_worker_attempt(state: &RunState, attempt: &Attempt) -> bool {
+    !state.leader_attempts.contains(&attempt.id)
+        && matches!(
+            attempt.status,
+            AttemptStatus::Queued
+                | AttemptStatus::Dispatching
+                | AttemptStatus::Running
+                | AttemptStatus::WaitingForApproval
+                | AttemptStatus::WaitingForInput
+        )
+}
+
+fn is_drift_eligible(state: &RunState) -> bool {
+    state.control == RunControl::Running
+        && !state.repository.trim().is_empty()
+        && (state
+            .attempts
+            .values()
+            .any(|attempt| is_live_worker_attempt(state, attempt))
+            || state
+                .tasks
+                .values()
+                .any(|task| task.status == TaskStatus::AwaitingVerification))
+}
+
+fn log_drift_error(context: &str, repo: &Path, error: &AppError) {
+    let message = redact_text(&error.to_string());
+    let lower = message.to_ascii_lowercase();
+    let kind = if lower.contains("index.lock") {
+        "transient git index.lock"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "transient timeout"
+    } else {
+        "error"
+    };
+    eprintln!(
+        "central-server: drift {context} skipped ({kind}) for {}: {message}",
+        repo.display()
+    );
+}
+
+/// Observe external drift across every eligible `Running` run, caching
+/// `observe_snapshot` per repository path within this tick and debouncing
+/// pure `WorkingTreeDirty` edits until identical for [`DIRTY_DEBOUNCE`].
+/// `RepositoryHead` changes and initial baselines commit immediately.
+/// Transient `.git/index.lock`, timeout, and IO errors are logged and skipped
+/// without failing the run. Returns the number of committed drift records.
+#[allow(clippy::too_many_arguments)]
+pub async fn drift_pass(
+    store: &Arc<dyn Store>,
+    clock: &Arc<dyn Clock>,
+    ids: &Arc<dyn IdSource>,
+    agent: &Arc<dyn AgentGateway>,
+    actor: &Actor,
+    observer: &Arc<dyn WorldObserver>,
+    workspace: Option<&Arc<dyn WorkspaceManager>>,
+    pending_dirty: &mut HashMap<PathBuf, (ObservedWorld, Instant)>,
+    now_instant: Instant,
+) -> usize {
+    let run_ids = match store.list_run_ids().await {
+        Ok(ids) => ids,
+        Err(error) => {
+            let safe = redact_text(&error.to_string());
+            eprintln!("central-server: drift scan cannot list runs: {safe}");
+            return 0;
+        }
+    };
+    let now = clock.now();
+    let mut observed_cache: HashMap<PathBuf, Option<ObservedWorld>> = HashMap::new();
+    let mut repos_dirty_ready: HashMap<PathBuf, bool> = HashMap::new();
+    let mut repos_dirty_waiting: HashSet<PathBuf> = HashSet::new();
+    let mut committed = 0usize;
+
+    for run_id in run_ids {
+        let state = match store.load(run_id).await {
+            Ok(Some(state)) => state,
+            Ok(None) => continue,
+            Err(error) => {
+                let safe = redact_text(&error.to_string());
+                eprintln!("central-server: drift scan cannot load run {run_id}: {safe}");
+                continue;
+            }
+        };
+        if !is_drift_eligible(&state) {
+            continue;
+        }
+        let repo_path = PathBuf::from(&state.repository);
+        let runtime = Runtime::new(
+            Arc::clone(store),
+            Arc::clone(clock),
+            Arc::clone(ids),
+            Arc::clone(agent),
+            run_id,
+        )
+        .with_system_actor(actor.id);
+
+        if let Some(ws) = workspace {
+            for attempt in state
+                .attempts
+                .values()
+                .filter(|attempt| is_live_worker_attempt(&state, attempt))
+            {
+                if let Err(error) =
+                    refresh_attempt_footprint(&runtime, observer.as_ref(), ws.as_ref(), attempt.id)
+                        .await
+                {
+                    log_drift_error("footprint refresh", &repo_path, &error);
+                }
+            }
+        }
+
+        if !observed_cache.contains_key(&repo_path) {
+            let result = match observer.observe_snapshot(&repo_path, now).await {
+                Ok(observed) => Some(observed),
+                Err(error) => {
+                    log_drift_error("observe", &repo_path, &error);
+                    None
+                }
+            };
+            observed_cache.insert(repo_path.clone(), result);
+        }
+        let Some(observed) = observed_cache.get(&repo_path).and_then(Option::as_ref) else {
+            continue;
+        };
+
+        let source = match state.world_state.as_ref() {
+            Some(prev)
+                if prev.head_ref == observed.snapshot.head_ref
+                    && prev.dirty_fingerprint == observed.snapshot.dirty_fingerprint =>
+            {
+                continue;
+            }
+            None => ChangeSource::WorkingTreeDirty,
+            Some(prev) if prev.head_ref != observed.snapshot.head_ref => {
+                ChangeSource::RepositoryHead
+            }
+            Some(_) => {
+                let ready = *repos_dirty_ready
+                    .entry(repo_path.clone())
+                    .or_insert_with(|| match pending_dirty.get(&repo_path) {
+                        Some((prev_obs, first_seen))
+                            if prev_obs.snapshot.head_ref == observed.snapshot.head_ref
+                                && prev_obs.snapshot.dirty_fingerprint
+                                    == observed.snapshot.dirty_fingerprint =>
+                        {
+                            if now_instant.saturating_duration_since(*first_seen) >= DIRTY_DEBOUNCE {
+                                true
+                            } else {
+                                repos_dirty_waiting.insert(repo_path.clone());
+                                false
+                            }
+                        }
+                        _ => {
+                            pending_dirty
+                                .insert(repo_path.clone(), (observed.clone(), now_instant));
+                            repos_dirty_waiting.insert(repo_path.clone());
+                            false
+                        }
+                    });
+                if !ready {
+                    continue;
+                }
+                ChangeSource::WorkingTreeDirty
+            }
+        };
+
+        match record_external_change_if_drifted(
+            &runtime,
+            observer.as_ref(),
+            &repo_path,
+            source.clone(),
+            "scan_loop",
+            Some(observed),
+        )
+        .await
+        {
+            Ok(Some(_)) => committed += 1,
+            Ok(None) => {}
+            Err(error) => {
+                if source == ChangeSource::WorkingTreeDirty {
+                    repos_dirty_waiting.insert(repo_path.clone());
+                }
+                log_drift_error("record change", &repo_path, &error);
+            }
+        }
+    }
+
+    for (repo, maybe_obs) in observed_cache {
+        if maybe_obs.is_some() && !repos_dirty_waiting.contains(&repo) {
+            pending_dirty.remove(&repo);
+        }
+    }
+    committed
 }
 
 /// One scan pass over every known run. Returns `(ticked, sent, unknown)`.
@@ -139,11 +354,57 @@ pub async fn tick_all(
     actor: &Actor,
     config: &ScanConfig,
     secrets: &Arc<SecretVault>,
-    workspace: Option<Arc<dyn central_application::ports::workspace::WorkspaceManager>>,
+    workspace: Option<Arc<dyn WorkspaceManager>>,
     last_tick: &mut HashMap<RunId, Timestamp>,
 ) -> (usize, usize, usize) {
-    let scheduler = match scheduler_for(store, clock, ids, agent, actor, config, secrets, workspace)
-    {
+    let mut pending_dirty = HashMap::new();
+    tick_all_with_drift(
+        store,
+        clock,
+        ids,
+        agent,
+        actor,
+        config,
+        secrets,
+        workspace,
+        None,
+        None,
+        None,
+        &mut pending_dirty,
+        last_tick,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn tick_all_with_drift(
+    store: &Arc<dyn Store>,
+    clock: &Arc<dyn Clock>,
+    ids: &Arc<dyn IdSource>,
+    agent: &Arc<dyn AgentGateway>,
+    actor: &Actor,
+    config: &ScanConfig,
+    secrets: &Arc<SecretVault>,
+    workspace: Option<Arc<dyn WorkspaceManager>>,
+    world_observer: Option<Arc<dyn WorldObserver>>,
+    drift_urgent: Option<Arc<AtomicBool>>,
+    scan_notify: Option<Arc<Notify>>,
+    pending_dirty: &mut HashMap<PathBuf, (ObservedWorld, Instant)>,
+    last_tick: &mut HashMap<RunId, Timestamp>,
+) -> (usize, usize, usize) {
+    let scheduler = match scheduler_for(
+        store,
+        clock,
+        ids,
+        agent,
+        actor,
+        config,
+        secrets,
+        workspace.clone(),
+        world_observer.clone(),
+        drift_urgent.clone(),
+        scan_notify,
+    ) {
         Ok(scheduler) => scheduler,
         Err(error) => {
             eprintln!("central-server: scan scheduler unavailable: {error}");
@@ -151,6 +412,7 @@ pub async fn tick_all(
         }
     };
     let now = clock.now();
+    let now_instant = Instant::now();
     let run_ids = match store.list_run_ids().await {
         Ok(ids) => ids,
         Err(error) => {
@@ -158,9 +420,7 @@ pub async fn tick_all(
             return (0, 0, 0);
         }
     };
-    let mut ticked = 0;
-    let mut sent = 0;
-    let mut unknown = 0;
+    let mut running_runs: Vec<(RunId, RunState)> = Vec::new();
     for run_id in run_ids {
         let state = match store.load(run_id).await {
             Ok(Some(state)) => state,
@@ -170,9 +430,42 @@ pub async fn tick_all(
                 continue;
             }
         };
-        if state.control != RunControl::Running {
-            continue;
+        if state.control == RunControl::Running {
+            running_runs.push((run_id, state));
         }
+    }
+
+    let urgent = drift_urgent
+        .as_ref()
+        .is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
+    let dirty_due = pending_dirty
+        .values()
+        .any(|(_, first_seen)| now_instant.saturating_duration_since(*first_seen) >= DIRTY_DEBOUNCE);
+    let any_due = running_runs.iter().any(|(run_id, _)| {
+        let last = last_tick.get(run_id).copied().unwrap_or(Timestamp(0));
+        scheduler.should_tick(last, now)
+    });
+    if let Some(observer) = &world_observer {
+        if urgent || dirty_due || any_due {
+            drift_pass(
+                store,
+                clock,
+                ids,
+                agent,
+                actor,
+                observer,
+                workspace.as_ref(),
+                pending_dirty,
+                now_instant,
+            )
+            .await;
+        }
+    }
+
+    let mut ticked = 0;
+    let mut sent = 0;
+    let mut unknown = 0;
+    for (run_id, _state) in running_runs {
         let last = last_tick.get(&run_id).copied().unwrap_or(Timestamp(0));
         if !scheduler.should_tick(last, now) {
             continue;
@@ -205,17 +498,29 @@ pub fn spawn_scan_loop(
     config: ScanConfig,
     notify: Arc<Notify>,
     secrets: Arc<SecretVault>,
-    workspace: Option<Arc<dyn central_application::ports::workspace::WorkspaceManager>>,
+    workspace: Option<Arc<dyn WorkspaceManager>>,
+    world_observer: Option<Arc<dyn WorldObserver>>,
+    drift_urgent: Option<Arc<AtomicBool>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_tick: HashMap<RunId, Timestamp> = HashMap::new();
+        let mut pending_dirty: HashMap<PathBuf, (ObservedWorld, Instant)> = HashMap::new();
         let interval = Duration::from_millis(config.interval_ms.max(1));
         loop {
+            let mut delay = interval;
+            if let Some(earliest_due) = pending_dirty
+                .values()
+                .map(|(_, first_seen)| *first_seen + DIRTY_DEBOUNCE)
+                .min()
+            {
+                let remaining = earliest_due.saturating_duration_since(Instant::now());
+                delay = delay.min(remaining.max(Duration::from_millis(1)));
+            }
             tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
+                _ = tokio::time::sleep(delay) => {}
                 _ = notify.notified() => {}
             }
-            tick_all(
+            tick_all_with_drift(
                 &store,
                 &clock,
                 &ids,
@@ -224,6 +529,10 @@ pub fn spawn_scan_loop(
                 &config,
                 &secrets,
                 workspace.clone(),
+                world_observer.clone(),
+                drift_urgent.clone(),
+                Some(Arc::clone(&notify)),
+                &mut pending_dirty,
                 &mut last_tick,
             )
             .await;

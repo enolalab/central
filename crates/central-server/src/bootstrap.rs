@@ -969,6 +969,12 @@ pub async fn run(config: DaemonConfig) -> Result<(), BootstrapError> {
         central_infrastructure::workspace::GitWorkspaceManager::open(&config.state_dir)
             .map_err(BootstrapError::Storage)?,
     );
+    let observer_git = central_infrastructure::workspace::Git::new(config.state_dir.join("hooks"))
+        .map_err(BootstrapError::Storage)?;
+    let world_observer = Arc::new(central_infrastructure::workspace::GitWorldObserver::new(
+        observer_git,
+    ));
+    let drift_urgent = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let state = AppState {
         state_dir: config.state_dir.clone(),
         store,
@@ -992,6 +998,10 @@ pub async fn run(config: DaemonConfig) -> Result<(), BootstrapError> {
         shutdown: Arc::new(std::sync::Mutex::new(Some(shutdown_tx))),
         scan_notify: Arc::clone(&scan_notify),
         workspace,
+        world_observer: Some(
+            Arc::clone(&world_observer) as Arc<dyn central_application::ports::WorldObserver>
+        ),
+        drift_urgent: Arc::clone(&drift_urgent),
     };
     // Daemon scan loop (P3/T6 carries T1's scheduler into production):
     // periodic + on-event ticks via should_tick/tick. Parked runs stay
@@ -1018,6 +1028,8 @@ pub async fn run(config: DaemonConfig) -> Result<(), BootstrapError> {
                 as Arc<
                     dyn central_application::ports::workspace::WorkspaceManager,
                 >),
+            Some(Arc::clone(&world_observer) as Arc<dyn central_application::ports::WorldObserver>),
+            Some(Arc::clone(&drift_urgent)),
         );
     }
     eprintln!("central-server: listening on {addr}");
