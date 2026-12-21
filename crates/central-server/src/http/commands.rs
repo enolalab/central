@@ -137,7 +137,9 @@ pub async fn post_command(
             criteria_hash,
             ..
         } => {
-            let observer = super::results::observer_for_run(&state, run_id).await;
+            let observer = super::results::observer_for_run(&state, run_id)
+                .await
+                .map_err(app_error_response)?;
             central_application::validity::commit_worker_result_hashes_fenced(
                 &runtime,
                 observer,

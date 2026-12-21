@@ -40,19 +40,35 @@ fn runtime_for(state: &AppState, run_id: RunId) -> central_application::Runtime 
     .with_system_actor(state.actor.id)
 }
 
+/// Resolve the daemon's `WorldObserver` for `run_id`.
+///
+/// Fails closed with `AppError::Capability` (`503 capability_unavailable`) when
+/// a previously observed repository (`run_state.world_state.is_some()`) is no
+/// longer present on disk. For unobserved non-local/synthetic paths (e.g.,
+/// `world_state == None` and path absent), returns `Ok(None)` so non-git or
+/// remote-path runs stay usable.
 pub(crate) async fn observer_for_run(
     state: &AppState,
     run_id: RunId,
-) -> Option<&dyn central_application::ports::WorldObserver> {
-    let observer = state.world_observer.as_deref()?;
-    let run_state = state.store.load(run_id).await.ok()??;
-    if run_state.repository.trim().is_empty()
-        || !std::path::Path::new(&run_state.repository).exists()
-    {
-        None
-    } else {
-        Some(observer)
+) -> Result<Option<&dyn central_application::ports::WorldObserver>, central_application::contracts::AppError> {
+    let Some(observer) = state.world_observer.as_deref() else {
+        return Ok(None);
+    };
+    let Some(run_state) = state.store.load(run_id).await? else {
+        return Ok(None);
+    };
+    if run_state.repository.trim().is_empty() {
+        return Ok(None);
     }
+    if !std::path::Path::new(&run_state.repository).exists() {
+        if run_state.world_state.is_some() {
+            return Err(central_application::contracts::AppError::Capability(
+                "repository path is unavailable for drift observation".to_string(),
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(observer))
 }
 
 /// Import rights: the owner, a control client, or the bridge bound to
@@ -105,7 +121,9 @@ pub async fn post_results(
             ),
         ));
     }
-    let observer = observer_for_run(&state, run_id).await;
+    let observer = observer_for_run(&state, run_id)
+        .await
+        .map_err(app_error_response)?;
     let runtime = runtime_for(&state, run_id);
     let (receipt, seal) = central_application::validity::commit_worker_result_fenced(
         &runtime,

@@ -19,14 +19,14 @@ use axum::Json;
 use central_application::ports::{Clock, IdSource};
 use central_application::scheduler::DEFAULT_MAX_PARALLEL;
 use central_application::validity::{
-    build_drift_handover, record_external_change_if_drifted, refresh_attempt_footprint,
-    reverify_stale_candidate,
+    approved_checks_for_task, build_drift_handover, record_external_change_if_drifted,
+    refresh_attempt_footprint, reverify_stale_candidate,
 };
 use central_application::Runtime;
 use central_domain::{
     ApplyProbeSummary, AttemptId, AttemptStatus, ChangeSource, Command, CommandEnvelope,
-    DriftPolicy, IntegrationCheck, ReuseBindings, ReuseDecision, RunControl, RunId, RunState,
-    StaleReason, TaskKind, TaskStatus,
+    DriftPolicy, ReuseBindings, ReuseDecision, RunControl, RunId, RunState, StaleReason,
+    TaskStatus,
 };
 use central_infrastructure::checks::{ApprovedCommand, SupervisedCheckRunner};
 use central_infrastructure::workspace::Git;
@@ -153,47 +153,6 @@ async fn read_only_drift_diff(
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn approved_checks_for_task(
-    state: &RunState,
-    task_id: central_domain::TaskId,
-) -> Vec<IntegrationCheck> {
-    let Some(active) = state.active_plan.as_ref() else {
-        return Vec::new();
-    };
-    let Some(plan_rev) = state.plans.get(active) else {
-        return Vec::new();
-    };
-    let collect = |spec: &central_domain::IntegrationSpec| -> Vec<IntegrationCheck> {
-        spec.baseline
-            .iter()
-            .chain(spec.affected.iter())
-            .chain(spec.acceptance.iter())
-            .cloned()
-            .collect()
-    };
-    if let Some(plan_task) = plan_rev.document.tasks.iter().find(|t| t.id == task_id) {
-        if let Some(spec) = plan_task.integration.as_ref() {
-            if spec.check_count() > 0 {
-                return collect(spec);
-            }
-        }
-    }
-    let mut checks = Vec::new();
-    for plan_task in &plan_rev.document.tasks {
-        if plan_task.kind == TaskKind::Integration
-            && (plan_task.depends_on.contains(&task_id)
-                || plan_task.data_depends_on.contains(&task_id))
-        {
-            if let Some(spec) = plan_task.integration.as_ref() {
-                if spec.check_count() > 0 {
-                    checks.extend(collect(spec));
-                }
-            }
-        }
-    }
-    checks
-}
-
 fn sanitize_probe(probe: ApplyProbeSummary) -> ApplyProbeSummary {
     match probe {
         ApplyProbeSummary::Unavailable { reason } => {
@@ -254,7 +213,7 @@ pub async fn post_drift_check(
     auth.require_control()?;
     let run_id = parse_run_id(&raw_id)?;
     let run_state = load_run(&state, run_id).await?;
-    let observer = state.world_observer.as_deref().ok_or_else(|| {
+    let _ = state.world_observer.as_deref().ok_or_else(|| {
         error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "capability_unavailable",
@@ -268,8 +227,12 @@ pub async fn post_drift_check(
         .map(|(aid, rec)| (*aid, rec.validity.clone()))
         .collect::<std::collections::BTreeMap<_, _>>();
     let runtime = runtime_for(&state, run_id);
+    let observer_opt = super::results::observer_for_run(&state, run_id)
+        .await
+        .map_err(app_error_response)?;
+    let observer_available = observer_opt.is_some();
 
-    if !run_state.repository.trim().is_empty() && Path::new(&run_state.repository).exists() {
+    if let Some(observer) = observer_opt {
         record_external_change_if_drifted(
             &runtime,
             observer,
@@ -280,12 +243,13 @@ pub async fn post_drift_check(
         )
         .await
         .map_err(app_error_response)?;
-    }
 
-    for (aid, attempt) in &run_state.attempts {
-        if is_live_worker_attempt(&run_state, *aid, attempt.status) {
-            let _ =
-                refresh_attempt_footprint(&runtime, observer, state.workspace.as_ref(), *aid).await;
+        for (aid, attempt) in &run_state.attempts {
+            if is_live_worker_attempt(&run_state, *aid, attempt.status) {
+                refresh_attempt_footprint(&runtime, observer, state.workspace.as_ref(), *aid)
+                    .await
+                    .map_err(app_error_response)?;
+            }
         }
     }
 
@@ -302,6 +266,7 @@ pub async fn post_drift_check(
         state.scan_notify.notify_one();
     }
     Ok(Json(serde_json::json!({
+        "observer_available": observer_available,
         "world_state": project_world_state(after.world_state.as_ref()),
         "changes_recorded": changes_recorded,
         "impacted_attempts": impacted.into_iter().collect::<Vec<_>>(),
@@ -435,13 +400,23 @@ pub async fn post_stale_reverify(
     let run_id = parse_run_id(&raw_id)?;
     let attempt = parse_attempt_id(&raw_attempt)?;
     let run_state = load_run(&state, run_id).await?;
-    let observer = state.world_observer.as_deref().ok_or_else(|| {
+    let _ = state.world_observer.as_deref().ok_or_else(|| {
         error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "capability_unavailable",
             "world observer is not configured on this daemon",
         )
     })?;
+    let observer = super::results::observer_for_run(&state, run_id)
+        .await
+        .map_err(app_error_response)?
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "capability_unavailable",
+                "repository path is unavailable for drift observation",
+            )
+        })?;
     if !run_state.attempts.contains_key(&attempt) {
         return Err(error_response(
             StatusCode::NOT_FOUND,

@@ -166,7 +166,10 @@ pub async fn post_integration_run(
             "at least one approved check is required; refusing an unchecked promotion",
         ));
     }
-    if let Some(observer) = state.world_observer.as_deref() {
+    if let Some(observer) = super::results::observer_for_run(&state, run_id)
+        .await
+        .map_err(app_error_response)?
+    {
         let runtime = Runtime::new(
             Arc::clone(&state.store),
             Arc::clone(&state.clock) as Arc<dyn Clock>,
@@ -176,18 +179,16 @@ pub async fn post_integration_run(
         )
         .with_secrets(Arc::clone(&state.secrets))
         .with_system_actor(state.actor.id);
-        if !run_state.repository.trim().is_empty() && Path::new(&run_state.repository).exists() {
-            record_external_change_if_drifted(
-                &runtime,
-                observer,
-                Path::new(&run_state.repository),
-                ChangeSource::WorkingTreeDirty,
-                "integration_pre_check",
-                None,
-            )
-            .await
-            .map_err(app_error_response)?;
-        }
+        record_external_change_if_drifted(
+            &runtime,
+            observer,
+            Path::new(&run_state.repository),
+            ChangeSource::WorkingTreeDirty,
+            "integration_pre_check",
+            None,
+        )
+        .await
+        .map_err(app_error_response)?;
         refresh_attempt_footprint(&runtime, observer, state.workspace.as_ref(), attempt)
             .await
             .map_err(app_error_response)?;

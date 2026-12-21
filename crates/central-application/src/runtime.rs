@@ -114,7 +114,19 @@ impl Runtime {
         envelope: CommandEnvelope,
     ) -> Result<Receipt, AppError> {
         let payload_hash = command_payload_hash(&envelope)?;
+        self.execute_with_payload_hash(actor, envelope, payload_hash)
+            .await
+    }
 
+    /// Commit `envelope` using a caller-supplied canonical `payload_hash` (used
+    /// when a command field such as `candidate_commit` is daemon-generated and
+    /// non-deterministic across idempotent retries).
+    pub(crate) async fn execute_with_payload_hash(
+        &self,
+        actor: Actor,
+        envelope: CommandEnvelope,
+        payload_hash: central_domain::ContentHash,
+    ) -> Result<Receipt, AppError> {
         // Receipt replay before decide: a duplicate with the same payload
         // returns the first receipt even if re-deciding would now fail;
         // the same command id with a different payload conflicts.

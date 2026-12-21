@@ -8,7 +8,7 @@ use central_domain::{
     StaleReason, TaskId, TaskKind, WorldRevision, WorldSnapshot,
 };
 
-use crate::contracts::{AppError, Receipt};
+use crate::contracts::{command_payload_hash, AppError, Receipt};
 use crate::handover::WorkerResultV1;
 use crate::ports::checks::{CheckRequest, CheckRunner};
 use crate::ports::drift::{ApplyProbe, ObservedWorld, WorldObserver};
@@ -263,20 +263,56 @@ pub async fn refresh_attempt_footprint(
     Ok(Some(ws_ref))
 }
 
+async fn record_apply_probe_with_retry(
+    runtime: &Runtime,
+    attempt: AttemptId,
+    probe: ApplyProbeSummary,
+    world_revision: WorldRevision,
+) -> Result<Receipt, AppError> {
+    for attempt_idx in 0..MAX_DRIFT_CAS_RETRIES {
+        match runtime
+            .execute(
+                Actor::system(runtime.system_actor_id()),
+                CommandEnvelope {
+                    id: runtime.ids().next_command_id(),
+                    expected_revision: None,
+                    command: Command::RecordApplyProbe {
+                        attempt,
+                        probe: probe.clone(),
+                        world_revision,
+                    },
+                },
+            )
+            .await
+        {
+            Ok(receipt) => return Ok(receipt),
+            Err(err)
+                if err.code() == "stale_revision" && attempt_idx + 1 < MAX_DRIFT_CAS_RETRIES =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("bounded retry loop always returns on final attempt")
+}
+
 /// Fence and commit an already-sealed worker result (shared by
 /// [`commit_worker_result_fenced`] and `POST /v1/commands` when intercepting
 /// `Command::RecordWorkerResult`):
-/// 1. Validates run existence and (when no receipt exists yet) `expected_revision`.
-/// 2. Observes latest repository world (`RecordExternalChange`) and refreshes
+/// 1. Checks idempotent receipt replay against the canonical payload hash
+///    (excluding the non-deterministic daemon-generated `candidate_commit`).
+/// 2. Validates run existence and (when no receipt exists yet) `expected_revision`.
+/// 3. Observes latest repository world (`RecordExternalChange`) and refreshes
 ///    the attempt's worktree footprint (`UpdateAttemptFootprint`) as `Actor::system`
 ///    when the attempt exists in the run.
-/// 3. Seals the live worktree (`seal_live`) — always overwriting any caller
+/// 4. Seals the live worktree (`seal_live`) — always overwriting any caller
 ///    `candidate_commit` (`None` for scratch-backed attempts).
-/// 4. Commits `Command::RecordWorkerResult` with `command_id` (and
+/// 5. Commits `Command::RecordWorkerResult` with `command_id` (and
 ///    `expected_revision: None` so pre-check commits never self-conflict).
-/// 5. If fencing created a `StaleCandidate(ExternalDrift)`, immediately runs
+/// 6. If fencing created a `StaleCandidate(ExternalDrift)`, immediately runs
 ///    `probe_clean_apply` (or `Unavailable { reason: "no_git_worktree" }`) and
-///    commits `Command::RecordApplyProbe` as `Actor::system`.
+///    commits `Command::RecordApplyProbe` as `Actor::system` with CAS retries.
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_worker_result_hashes_fenced(
     runtime: &Runtime,
@@ -290,24 +326,41 @@ pub async fn commit_worker_result_hashes_fenced(
     candidate_hash: ContentHash,
     criteria_hash: ContentHash,
 ) -> Result<Receipt, AppError> {
+    let canonical_envelope = CommandEnvelope {
+        id: command_id,
+        expected_revision: None,
+        command: Command::RecordWorkerResult {
+            attempt: attempt_id,
+            input_hash: input_hash.clone(),
+            candidate_hash: candidate_hash.clone(),
+            criteria_hash: criteria_hash.clone(),
+            candidate_commit: None,
+        },
+    };
+    let canonical_payload_hash = command_payload_hash(&canonical_envelope)?;
+
     let existing_receipt = runtime.store().receipt(actor.id, command_id).await?;
+    if existing_receipt.is_some() {
+        return runtime
+            .execute_with_payload_hash(actor, canonical_envelope, canonical_payload_hash)
+            .await;
+    }
+
     let run_state = runtime
         .store()
         .load(runtime.run_id())
         .await?
         .ok_or_else(|| AppError::NotFound(format!("run {} not found", runtime.run_id())))?;
-    if existing_receipt.is_none() {
-        if let Some(expected) = expected_revision {
-            if expected != run_state.revision {
-                return Err(AppError::Conflict(format!(
-                    "expected revision {} but run is at revision {}",
-                    expected.0, run_state.revision.0
-                )));
-            }
+    if let Some(expected) = expected_revision {
+        if expected != run_state.revision {
+            return Err(AppError::Conflict(format!(
+                "expected revision {} but run is at revision {}",
+                expected.0, run_state.revision.0
+            )));
         }
     }
 
-    if existing_receipt.is_none() && run_state.attempts.contains_key(&attempt_id) {
+    if run_state.attempts.contains_key(&attempt_id) {
         if let Some(obs) = observer {
             if !run_state.repository.trim().is_empty() {
                 record_external_change_if_drifted(
@@ -327,7 +380,7 @@ pub async fn commit_worker_result_hashes_fenced(
     }
 
     let sealed_candidate_ref = match workspace {
-        Some(ws) if existing_receipt.is_none() && run_state.attempts.contains_key(&attempt_id) => {
+        Some(ws) if run_state.attempts.contains_key(&attempt_id) => {
             match ws.seal_live(attempt_id).await {
                 Ok(cand) => Some(cand),
                 Err(AppError::NotFound(_)) => None,
@@ -339,7 +392,7 @@ pub async fn commit_worker_result_hashes_fenced(
     let candidate_commit = sealed_candidate_ref.as_ref().map(|c| c.commit.clone());
 
     let receipt = runtime
-        .execute(
+        .execute_with_payload_hash(
             actor,
             CommandEnvelope {
                 id: command_id,
@@ -352,12 +405,9 @@ pub async fn commit_worker_result_hashes_fenced(
                     candidate_commit,
                 },
             },
+            canonical_payload_hash,
         )
         .await?;
-
-    if existing_receipt.is_some() {
-        return Ok(receipt);
-    }
 
     if let Some(after) = runtime.store().load(runtime.run_id()).await? {
         if let Some(cand) = after.stale_candidates.get(&attempt_id) {
@@ -390,20 +440,13 @@ pub async fn commit_worker_result_hashes_fenced(
                         reason: "no_git_worktree".to_string(),
                     },
                 };
-                runtime
-                    .execute(
-                        Actor::system(runtime.system_actor_id()),
-                        CommandEnvelope {
-                            id: runtime.ids().next_command_id(),
-                            expected_revision: None,
-                            command: Command::RecordApplyProbe {
-                                attempt: attempt_id,
-                                probe: probe_summary,
-                                world_revision: after.world_revision,
-                            },
-                        },
-                    )
-                    .await?;
+                record_apply_probe_with_retry(
+                    runtime,
+                    attempt_id,
+                    probe_summary,
+                    after.world_revision,
+                )
+                .await?;
             }
         }
     }
@@ -451,7 +494,9 @@ pub async fn commit_worker_result_fenced(
     Ok((receipt, seal))
 }
 
-fn approved_checks_for_task(state: &RunState, task_id: TaskId) -> Vec<IntegrationCheck> {
+/// Collect approved `IntegrationSpec` checks for `task_id` (on itself or on a
+/// dependent `Integration` task in the active plan).
+pub fn approved_checks_for_task(state: &RunState, task_id: TaskId) -> Vec<IntegrationCheck> {
     let Some(active) = state.active_plan.as_ref() else {
         return Vec::new();
     };
@@ -581,20 +626,13 @@ pub async fn reverify_stale_candidate(
         },
     };
     let probe_summary = probe.to_summary();
-    let probe_receipt = runtime
-        .execute(
-            Actor::system(runtime.system_actor_id()),
-            CommandEnvelope {
-                id: runtime.ids().next_command_id(),
-                expected_revision: None,
-                command: Command::RecordApplyProbe {
-                    attempt: attempt_id,
-                    probe: probe_summary.clone(),
-                    world_revision: state.world_revision,
-                },
-            },
-        )
-        .await?;
+    let probe_receipt = record_apply_probe_with_retry(
+        runtime,
+        attempt_id,
+        probe_summary.clone(),
+        state.world_revision,
+    )
+    .await?;
 
     let ApplyProbe::Clean { merged_tree } = probe else {
         return Ok((probe_summary, false, probe_receipt));

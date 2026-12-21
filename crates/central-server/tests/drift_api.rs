@@ -1140,3 +1140,188 @@ fn cors_preflight_allows_put_for_drift_policy() {
         "allow-methods must include PUT: {allow_methods}"
     );
 }
+
+#[test]
+fn commands_endpoint_record_worker_result_replay_returns_receipt_and_conflict_on_changed_hash() {
+    let task_a = "00000000-0000-0000-0000-000000000001";
+    let (repo, head) = fixture_repo("drift-cmd-replay");
+    let dir = state_dir("drift-cmd-replay-srv");
+    let server = start_server_with_scan(&dir, "200");
+    let run = setup_repo_run(
+        &server,
+        &repo,
+        &head,
+        800,
+        scoped_plan_json(&["calc.py"], &["notes.txt"]),
+    );
+    let (attempt_a, _) = poll_task_attempt(&server, &run, task_a);
+    let wt_a = find_worktree(&dir, &attempt_a);
+    std::fs::write(wt_a.join("calc.py"), "REPLAY_WORK = 1\n").expect("wt edit");
+
+    let criteria_hash = task_criteria_hash(&server, &run, task_a);
+    let first_cmd = json!({
+        "RecordWorkerResult": {
+            "attempt": attempt_a,
+            "input_hash": "11".repeat(32),
+            "candidate_hash": "22".repeat(32),
+            "criteria_hash": criteria_hash,
+            "candidate_commit": "000000000000000000000000000000000000cafe",
+        }
+    });
+    let (status, first_receipt) = post_command(&server, Some(&run), 810, first_cmd);
+    assert_eq!(status, 200, "first RecordWorkerResult: {first_receipt}");
+
+    // Same command_id on Git-backed worktree replays original receipt even with a different forged commit.
+    let replay_cmd = json!({
+        "RecordWorkerResult": {
+            "attempt": attempt_a,
+            "input_hash": "11".repeat(32),
+            "candidate_hash": "22".repeat(32),
+            "criteria_hash": criteria_hash,
+            "candidate_commit": "000000000000000000000000000000000000beef",
+        }
+    });
+    let (status, replay_receipt) = post_command(&server, Some(&run), 810, replay_cmd);
+    assert_eq!(status, 200, "replay must return 200: {replay_receipt}");
+    assert_eq!(
+        replay_receipt, first_receipt,
+        "replay must return exact original receipt"
+    );
+
+    // Same command_id with changed candidate_hash must still fail with 409 command_conflict.
+    let conflict_cmd = json!({
+        "RecordWorkerResult": {
+            "attempt": attempt_a,
+            "input_hash": "11".repeat(32),
+            "candidate_hash": "99".repeat(32),
+            "criteria_hash": criteria_hash,
+            "candidate_commit": null,
+        }
+    });
+    let (status, conflict_err) = post_command(&server, Some(&run), 810, conflict_cmd);
+    assert_eq!(status, 409, "changed hash must conflict: {conflict_err}");
+    assert_eq!(
+        conflict_err["error"]["code"], "command_conflict",
+        "err: {conflict_err}"
+    );
+}
+
+#[test]
+fn missing_previously_observed_repo_fails_closed_with_503() {
+    let task_a = "00000000-0000-0000-0000-000000000001";
+    let (repo, head) = fixture_repo("drift-missing-repo");
+    let dir = state_dir("drift-missing-repo-srv");
+    let server = start_server_with_scan(&dir, "200");
+    let token = server.token();
+
+    // Unobserved synthetic path returns 200 with observer_available: false.
+    let (status, receipt) = post_command(
+        &server,
+        None,
+        900,
+        json!({"CreateRun": {"goal": "synthetic", "repository": "/tmp/central-nonexistent-repo-xyz"}}),
+    );
+    assert_eq!(status, 200, "create synthetic run: {receipt}");
+    let synth_run = receipt["run_id"].as_str().expect("run id").to_string();
+    let (status, body) = http(
+        "POST",
+        &server.addr,
+        &format!("/v1/runs/{synth_run}/drift/check"),
+        Some(&token),
+        Some("{}"),
+        &[],
+    );
+    assert_eq!(status, 200, "synthetic drift check: {body}");
+    let synth_check: Value = serde_json::from_str(&body).expect("synth check json");
+    assert_eq!(
+        synth_check["observer_available"], false,
+        "synth check: {synth_check}"
+    );
+
+    // Real repo: observe once so world_state is populated, then move it away.
+    let run = setup_repo_run(
+        &server,
+        &repo,
+        &head,
+        910,
+        scoped_plan_json(&["calc.py"], &["notes.txt"]),
+    );
+    let (attempt_a, _) = poll_task_attempt(&server, &run, task_a);
+    let (status, body) = post_until_settled(
+        &server,
+        &token,
+        &format!("/v1/runs/{run}/drift/check"),
+        "{}",
+    );
+    assert_eq!(status, 200, "initial drift check: {body}");
+    let init_check: Value = serde_json::from_str(&body).expect("init check json");
+    assert_eq!(
+        init_check["observer_available"], true,
+        "init check: {init_check}"
+    );
+
+    let moved_repo = repo.with_file_name("repo-moved");
+    std::fs::rename(&repo, &moved_repo).expect("move repo away");
+
+    let (status, body) = http(
+        "POST",
+        &server.addr,
+        &format!("/v1/runs/{run}/drift/check"),
+        Some(&token),
+        Some("{}"),
+        &[],
+    );
+    assert_eq!(status, 503, "drift/check must fail closed: {status} {body}");
+    let err: Value = serde_json::from_str(&body).expect("err json");
+    assert_eq!(err["error"]["code"], "capability_unavailable", "err: {err}");
+
+    let (status, body) = http(
+        "POST",
+        &server.addr,
+        &format!("/v1/runs/{run}/integration/run"),
+        Some(&token),
+        Some(
+            &json!({
+                "attempt": attempt_a,
+                "base": head,
+                "refName": "refs/heads/central-good",
+                "expectedParent": head,
+                "approvedPlan": "dd".repeat(32),
+                "checks": approved_checks(),
+            })
+            .to_string(),
+        ),
+        &[],
+    );
+    assert_eq!(
+        status, 503,
+        "integration/run must fail closed: {status} {body}"
+    );
+    let err: Value = serde_json::from_str(&body).expect("err json");
+    assert_eq!(err["error"]["code"], "capability_unavailable", "err: {err}");
+
+    let (status, body) = http(
+        "POST",
+        &server.addr,
+        &format!("/v1/runs/{run}/attempts/{attempt_a}/results"),
+        Some(&token),
+        Some(
+            &json!({
+                "version": 1,
+                "attemptId": attempt_a,
+                "inputHash": "11".repeat(32),
+                "candidatePath": "calc.py",
+                "candidateHash": "22".repeat(32),
+                "evidencePaths": [],
+                "summary": "missing repo check"
+            })
+            .to_string(),
+        ),
+        &[],
+    );
+    assert_eq!(status, 503, "results must fail closed: {status} {body}");
+    let err: Value = serde_json::from_str(&body).expect("err json");
+    assert_eq!(err["error"]["code"], "capability_unavailable", "err: {err}");
+
+    let _ = std::fs::rename(&moved_repo, &repo);
+}
