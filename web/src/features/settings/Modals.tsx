@@ -1,14 +1,37 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ProviderSettingItem } from '../../api/types';
 import { Badge, Button, DialogFrame } from '../../components/ui';
 import { isAbsoluteRepoPath } from '../../domain/preferences';
 import { useCentral } from '../../state/store';
+
+async function readTokenFile(file: File): Promise<string> {
+  if (typeof file.text === 'function') {
+    return file.text();
+  }
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error ?? new Error('Không thể đọc tệp khoá.'));
+    reader.readAsText(file);
+  });
+}
 
 export function ConnectModal() {
   const { modal, setModal, connect } = useCentral();
   const [input, setInput] = useState('');
   const [err, setErr] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const modalRef = useRef(modal);
+  modalRef.current = modal;
 
   return (
     <DialogFrame
@@ -42,10 +65,20 @@ export function ConnectModal() {
           <input
             type="file"
             onChange={async (e) => {
-              const file = e.target.files?.[0];
-              if (file) {
-                setInput((await file.text()).trim());
-                setErr('');
+              const inputEl = e.currentTarget;
+              const file = inputEl.files?.[0];
+              inputEl.value = '';
+              if (!file) return;
+              try {
+                const text = (await readTokenFile(file)).trim();
+                if (mountedRef.current && modalRef.current === 'connect') {
+                  setInput(text);
+                  setErr('');
+                }
+              } catch (readErr) {
+                if (mountedRef.current && modalRef.current === 'connect') {
+                  setErr(readErr instanceof Error ? readErr.message : 'Không thể đọc tệp khoá.');
+                }
               }
             }}
             className="text-xs text-[var(--muted)]"
@@ -56,16 +89,23 @@ export function ConnectModal() {
           variant="primary"
           disabled={submitting || !input.trim()}
           onClick={async () => {
+            const targetToken = input;
             setSubmitting(true);
             setErr('');
             try {
-              await connect(input);
-              setInput('');
-              setModal('none');
+              await connect(targetToken);
+              if (mountedRef.current && modalRef.current === 'connect') {
+                setInput('');
+                setModal('none');
+              }
             } catch (e) {
-              setErr(e instanceof Error ? e.message : 'Không thể kết nối.');
+              if (mountedRef.current && modalRef.current === 'connect') {
+                setErr(e instanceof Error ? e.message : 'Không thể kết nối.');
+              }
             } finally {
-              setSubmitting(false);
+              if (mountedRef.current) {
+                setSubmitting(false);
+              }
             }
           }}
         >
@@ -283,12 +323,30 @@ export function AgentSettingsModal() {
 
 export function StopConfirmModal() {
   const { modal, setModal, activeRun, client, runAction, isPending, errors, refreshActive } = useCentral();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const modalRef = useRef(modal);
+  modalRef.current = modal;
+  const runIdRef = useRef(activeRun?.state.run_id ?? '');
+  runIdRef.current = activeRun?.state.run_id ?? '';
+
   if (!activeRun) return null;
   const key = `stop:${activeRun.state.run_id}`;
+  const pending = isPending(key);
   return (
     <DialogFrame
       open={modal === 'stop-confirm'}
-      onOpenChange={(open) => setModal(open ? 'stop-confirm' : 'none')}
+      onOpenChange={(open) => {
+        if (open || !pending) {
+          setModal(open ? 'stop-confirm' : 'none');
+        }
+      }}
       title="Dừng công việc hiện tại?"
       description="Central sẽ yêu cầu huỷ các attempt đang chạy của run này."
       widthClass="max-w-sm"
@@ -296,17 +354,23 @@ export function StopConfirmModal() {
       <div className="flex flex-col gap-3">
         {errors[key] ? <p className="text-xs text-[var(--red-text)]">{errors[key]}</p> : null}
         <div className="flex justify-end gap-2">
-          <Button onClick={() => setModal('none')}>Huỷ</Button>
+          <Button disabled={pending} onClick={() => setModal('none')}>
+            Huỷ
+          </Button>
           <Button
             variant="danger"
-            disabled={isPending(key)}
-            onClick={() =>
+            disabled={pending}
+            onClick={() => {
+              const targetRun = activeRun;
+              const targetRunId = targetRun.state.run_id;
               void runAction(key, async () => {
-                await client.sendCommand('Stop', activeRun);
+                await client.sendCommand('Stop', targetRun);
                 await refreshActive();
-                setModal('none');
-              })
-            }
+                if (mountedRef.current && modalRef.current === 'stop-confirm' && runIdRef.current === targetRunId) {
+                  setModal('none');
+                }
+              });
+            }}
           >
             Dừng công việc
           </Button>

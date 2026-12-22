@@ -31,7 +31,7 @@ export function collectAttentionForRun(
         kind: 'inbox',
         repo: state.repository,
         runId: state.run_id,
-        title: entry.kind === 'approval' ? 'Yêu cầu phê duyệt' : 'Câu hỏi đang chờ trả lời',
+        title: entry.kind.toLowerCase() === 'approval' ? 'Yêu cầu phê duyệt' : 'Câu hỏi đang chờ trả lời',
         detail: entry.preview || entry.key,
         inboxKey: entry.key,
       });

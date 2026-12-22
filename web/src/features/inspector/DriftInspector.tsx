@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
+import type { ReverifyResponse } from '../../api/types';
 import { Badge, Button, cn } from '../../components/ui';
 import {
   autoRestartBanner,
@@ -7,9 +8,29 @@ import {
   collectDriftIssues,
   driftDetectedWorld,
   shortSha,
+  type DriftChoiceSpec,
   type DriftIssue,
 } from '../../domain/drift';
 import { useCentral } from '../../state/store';
+
+function driftIssueKey(item: DriftIssue): string {
+  return `${item.kind}:${item.candidate?.attempt_id ?? item.attempt?.attempt_id ?? item.task?.task_id ?? ''}`;
+}
+
+function needsAttemptId(action: DriftChoiceSpec['action']): boolean {
+  return action === 'restart' || action === 'reverify' || action === 'repair' || action === 'discard';
+}
+
+function formatReverifyFailure(res: ReverifyResponse): string {
+  const base = 'Không thể xác minh lại lượt chạy này — bạn có thể chọn Sửa lại hoặc Bỏ qua.';
+  const rawDetail =
+    res.reason ??
+    res.detail ??
+    (typeof res.probe?.reason === 'string' ? res.probe.reason : undefined) ??
+    (typeof res.probe?.detail === 'string' ? res.probe.detail : undefined);
+  const detail = rawDetail?.trim();
+  return detail ? `${base} (${detail})` : base;
+}
 
 function PolicyForm() {
   const { activeRun, client, runAction, isPending, errors, refreshActive } = useCentral();
@@ -62,7 +83,7 @@ function PolicyForm() {
           const trimmed = maxRestarts.trim();
           const parsed = Number(trimmed);
           if (!/^\d+$/.test(trimmed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 10) {
-            setLocalErr('max_auto_restarts_per_task phải là số nguyên từ 0 đến 10.');
+            setLocalErr('Số lần tự chạy lại tối đa phải là số nguyên từ 0 đến 10.');
             return;
           }
           void runAction(key, async () => {
@@ -87,11 +108,34 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
   const { activeRun, client, openInspector, closeInspector, muteAttempt, runAction, isPending, errors, refreshActive } =
     useCentral();
   const [checkSummary, setCheckSummary] = useState('');
+  const [reverifyNotice, setReverifyNotice] = useState('');
   const state = activeRun?.state;
+  const runId = state?.run_id ?? '';
+  const attemptId = issue?.candidate?.attempt_id ?? issue?.attempt?.attempt_id ?? '';
+  const targetSig = `${runId}:${issue?.kind ?? ''}:${attemptId}`;
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const runIdRef = useRef(runId);
+  runIdRef.current = runId;
+  const targetSigRef = useRef(targetSig);
+  targetSigRef.current = targetSig;
+  const checkSeqRef = useRef(0);
 
   useEffect(() => {
+    checkSeqRef.current += 1;
     setCheckSummary('');
-  }, [state?.run_id]);
+  }, [runId]);
+
+  useEffect(() => {
+    setReverifyNotice('');
+  }, [targetSig]);
 
   if (!state) {
     return <p className="text-xs text-[var(--muted)]">Chưa có công việc nào đang mở để kiểm tra Drift.</p>;
@@ -126,15 +170,20 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
             variant="primary"
             className="mt-3 w-full"
             disabled={isPending(checkKey)}
-            onClick={() =>
+            onClick={() => {
+              const targetRunId = state.run_id;
+              const seq = ++checkSeqRef.current;
               void runAction(checkKey, async () => {
-                const res = await client.driftCheck(state.run_id);
+                const res = await client.driftCheck(targetRunId);
                 await refreshActive();
+                if (!mountedRef.current || runIdRef.current !== targetRunId || checkSeqRef.current !== seq) {
+                  return;
+                }
                 setCheckSummary(
                   `Đã kiểm tra: ${res.changes_recorded} thay đổi mới · ${res.impacted_attempts.length} lượt bị ảnh hưởng.`,
                 );
-              })
-            }
+              });
+            }}
           >
             <RefreshCw className="h-3.5 w-3.5" /> Kiểm tra Drift ngay
           </Button>
@@ -149,9 +198,9 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
           {!issues.length ? (
             <p className="text-xs text-[var(--muted)]">Không có lượt chạy hay kết quả nào bị drift.</p>
           ) : (
-            issues.map((item, idx) => (
+            issues.map((item) => (
               <div
-                key={idx}
+                key={driftIssueKey(item)}
                 className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2.5"
               >
                 <div className="min-w-0">
@@ -171,36 +220,44 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
   }
 
   const spec = buildDriftModalSpec(issue, state);
-  const attemptId = issue.candidate?.attempt_id ?? issue.attempt?.attempt_id ?? '';
   const banner = autoRestartBanner(issue.task, state.drift_policy);
   const driftedPaths = issue.candidate?.drifted_paths ?? issue.attempt?.drifted_paths ?? [];
   const conflictPaths = issue.candidate?.conflicting_paths ?? [];
   const actionKey = `drift-act:${attemptId || state.run_id}`;
 
-  const execute = (choice: typeof spec.primary) => {
+  const execute = (choice: DriftChoiceSpec) => {
     if (choice.action === 'mute') {
       if (issue.attempt) muteAttempt(issue.attempt);
       closeInspector();
       return;
     }
+    const clickRunId = state.run_id;
+    const clickAttemptId = attemptId;
+    const clickTargetSig = targetSig;
+    setReverifyNotice('');
     void runAction(actionKey, async () => {
+      let shouldClose = true;
       if (choice.action === 'restart') {
-        await client.restartAttempt(state.run_id, attemptId, choice.mode ?? 'handover');
-        closeInspector();
+        await client.restartAttempt(clickRunId, clickAttemptId, choice.mode ?? 'handover');
       } else if (choice.action === 'reverify') {
-        const res = await client.reverifyStale(state.run_id, attemptId);
-        if (res.reverified) closeInspector();
+        const res = await client.reverifyStale(clickRunId, clickAttemptId);
+        if (!res.reverified) {
+          shouldClose = false;
+          if (mountedRef.current && targetSigRef.current === clickTargetSig) {
+            setReverifyNotice(formatReverifyFailure(res));
+          }
+        }
       } else if (choice.action === 'repair') {
-        await client.repairStale(state.run_id, attemptId);
-        closeInspector();
+        await client.repairStale(clickRunId, clickAttemptId);
       } else if (choice.action === 'discard') {
-        await client.discardStale(state.run_id, attemptId);
-        closeInspector();
+        await client.discardStale(clickRunId, clickAttemptId);
       } else if (choice.action === 'disable_auto_cancel') {
-        await client.setDriftPolicy(state.run_id, { auto_cancel_on_stale: false });
-        closeInspector();
+        await client.setDriftPolicy(clickRunId, { auto_cancel_on_stale: false });
       }
       await refreshActive();
+      if (shouldClose && mountedRef.current && targetSigRef.current === clickTargetSig) {
+        closeInspector();
+      }
     });
   };
 
@@ -276,15 +333,24 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
       <div className="flex flex-col gap-2">
         <Button
           variant="danger"
-          disabled={isPending(actionKey) || (spec.primary.action === 'restart' && !attemptId)}
+          disabled={isPending(actionKey) || (needsAttemptId(spec.primary.action) && !attemptId)}
           onClick={() => execute(spec.primary)}
         >
           {spec.primary.label}
         </Button>
-        <Button variant="secondary" disabled={isPending(actionKey)} onClick={() => execute(spec.secondary)}>
+        <Button
+          variant="secondary"
+          disabled={isPending(actionKey) || (needsAttemptId(spec.secondary.action) && !attemptId)}
+          onClick={() => execute(spec.secondary)}
+        >
           {spec.secondary.label}
         </Button>
       </div>
+      {reverifyNotice ? (
+        <p className="rounded-lg border border-[var(--amber)] bg-[var(--amber-soft)] px-2.5 py-1.5 text-xs text-[var(--amber-text)]">
+          {reverifyNotice}
+        </p>
+      ) : null}
       {errors[actionKey] ? <p className="text-xs text-[var(--red-text)]">{errors[actionKey]}</p> : null}
       <PolicyForm key={state.run_id} />
     </div>

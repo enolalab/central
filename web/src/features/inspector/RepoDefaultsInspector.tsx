@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Button } from '../../components/ui';
 import { useCentral } from '../../state/store';
 
@@ -19,17 +19,37 @@ export function RepoDefaultsInspector() {
   const repoPref = selectedRepo ? prefs.repos[selectedRepo] : undefined;
   const defaultLeader = repoPref?.defaultLeaderProfileId ?? activeRun?.state.leader_profile ?? '';
   const defaultWorker = repoPref?.defaultWorkerProfileId ?? activeRun?.state.worker_profile ?? '';
-  const syncSig = `${selectedRepo}:${activeRun?.state.run_id ?? ''}:${defaultLeader}:${defaultWorker}`;
-  const [syncedSig, setSyncedSig] = useState(syncSig);
+  const repoRunSig = `${selectedRepo}:${activeRun?.state.run_id ?? ''}`;
+  const defaultsSig = `${defaultLeader}:${defaultWorker}`;
+  const [syncedRepoRunSig, setSyncedRepoRunSig] = useState(repoRunSig);
+  const [syncedDefaultsSig, setSyncedDefaultsSig] = useState(defaultsSig);
+  const [dirty, setDirty] = useState(false);
   const [leaderId, setLeaderId] = useState(defaultLeader);
   const [workerId, setWorkerId] = useState(defaultWorker);
   const [saved, setSaved] = useState('');
 
-  if (syncSig !== syncedSig) {
-    setSyncedSig(syncSig);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const repoRunSigRef = useRef(repoRunSig);
+  repoRunSigRef.current = repoRunSig;
+
+  if (repoRunSig !== syncedRepoRunSig) {
+    setSyncedRepoRunSig(repoRunSig);
+    setSyncedDefaultsSig(defaultsSig);
+    setDirty(false);
     setLeaderId(defaultLeader);
     setWorkerId(defaultWorker);
     setSaved('');
+  } else if (!dirty && defaultsSig !== syncedDefaultsSig) {
+    setSyncedDefaultsSig(defaultsSig);
+    setLeaderId(defaultLeader);
+    setWorkerId(defaultWorker);
   }
 
   if (!selectedRepo) {
@@ -56,6 +76,7 @@ export function RepoDefaultsInspector() {
           value={leaderId}
           onChange={(e) => {
             setLeaderId(e.target.value);
+            setDirty(true);
             setSaved('');
           }}
           className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 py-1.5"
@@ -75,6 +96,7 @@ export function RepoDefaultsInspector() {
           value={workerId}
           onChange={(e) => {
             setWorkerId(e.target.value);
+            setDirty(true);
             setSaved('');
           }}
           className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 py-1.5"
@@ -92,21 +114,32 @@ export function RepoDefaultsInspector() {
         variant="primary"
         size="sm"
         disabled={isPending(actionKey)}
-        onClick={() =>
+        onClick={() => {
+          const targetRepo = selectedRepo;
+          const targetRun = activeRun;
+          const nextLeader = leaderId;
+          const nextWorker = workerId;
+          const clickRepoRunSig = repoRunSig;
+          setSaved('');
           void runAction(actionKey, async () => {
-            setRepoDefaults(selectedRepo, leaderId || undefined, workerId || undefined);
-            if (activeRun) {
-              if (leaderId || activeRun.state.leader_profile) {
-                await client.setRunProfile(activeRun.state.run_id, 'leader', leaderId || null);
+            if (targetRun) {
+              if (nextLeader || targetRun.state.leader_profile) {
+                await client.setRunProfile(targetRun.state.run_id, 'leader', nextLeader || null);
               }
-              if (workerId || activeRun.state.worker_profile) {
-                await client.setRunProfile(activeRun.state.run_id, 'worker', workerId || null);
+              if (nextWorker || targetRun.state.worker_profile) {
+                await client.setRunProfile(targetRun.state.run_id, 'worker', nextWorker || null);
               }
+            }
+            setRepoDefaults(targetRepo, nextLeader || undefined, nextWorker || undefined);
+            if (targetRun) {
               await refreshActive();
             }
-            setSaved('Đã lưu cấu hình mặc định cho repo.');
-          })
-        }
+            if (mountedRef.current && repoRunSigRef.current === clickRepoRunSig) {
+              setDirty(false);
+              setSaved('Đã lưu cấu hình mặc định cho repo.');
+            }
+          });
+        }}
       >
         Lưu mặc định
       </Button>

@@ -320,4 +320,6 @@ export interface ReverifyResponse {
   reverified: boolean;
   has_runnable_checks: boolean;
   probe: Record<string, unknown>;
+  reason?: string;
+  detail?: string;
 }

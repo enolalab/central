@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Badge, Button } from '../../components/ui';
 import { useCentral } from '../../state/store';
 
@@ -6,12 +6,24 @@ export function InboxInspector({ inboxKey }: { inboxKey: string }) {
   const { activeRun, client, runAction, isPending, errors, closeInspector, refreshActive } = useCentral();
   const entry = activeRun?.state.inbox.find((e) => e.key === inboxKey);
 
-  const entrySig = entry ? `${inboxKey}:${entry.key}:${Boolean(entry.is_secret)}` : inboxKey;
+  const entrySig = entry ? `${inboxKey}:${entry.key}:${entry.preview_hash}:${Boolean(entry.is_secret)}` : inboxKey;
   const [syncedSig, setSyncedSig] = useState(entrySig);
   const [reason, setReason] = useState('');
   const [message, setMessage] = useState('');
   const [secretValue, setSecretValue] = useState('');
   const [asSecret, setAsSecret] = useState(() => Boolean(entry?.is_secret));
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const targetSig = `${activeRun?.state.run_id ?? ''}:${inboxKey}`;
+  const targetSigRef = useRef(targetSig);
+  targetSigRef.current = targetSig;
 
   if (entrySig !== syncedSig) {
     setSyncedSig(entrySig);
@@ -32,7 +44,9 @@ export function InboxInspector({ inboxKey }: { inboxKey: string }) {
   }
 
   const key = `inbox:${entry.key}`;
-  const isApproval = entry.kind === 'approval';
+  const isApproval = entry.kind.toLowerCase() === 'approval';
+  const trimmedReason = reason.trim();
+  const canDecline = trimmedReason.length > 0;
   const canSubmitAnswer = (asSecret ? secretValue : message).trim().length > 0;
 
   return (
@@ -50,7 +64,8 @@ export function InboxInspector({ inboxKey }: { inboxKey: string }) {
           <input
             value={reason}
             onChange={(e) => setReason(e.target.value)}
-            placeholder="Lý do từ chối (tuỳ chọn)"
+            placeholder="Lý do từ chối (bắt buộc)"
+            aria-label="Lý do từ chối (bắt buộc)"
             className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 py-1.5"
           />
           <div className="flex gap-2">
@@ -58,27 +73,40 @@ export function InboxInspector({ inboxKey }: { inboxKey: string }) {
               variant="primary"
               className="flex-1"
               disabled={isPending(key)}
-              onClick={() =>
+              onClick={() => {
+                const runId = activeRun.state.run_id;
+                const entryKey = entry.key;
+                const previewHash = entry.preview_hash;
+                const clickSig = targetSig;
                 void runAction(key, async () => {
-                  await client.approveInbox(activeRun.state.run_id, entry.key, entry.preview_hash);
+                  await client.approveInbox(runId, entryKey, previewHash);
                   await refreshActive();
-                  closeInspector();
-                })
-              }
+                  if (mountedRef.current && targetSigRef.current === clickSig) {
+                    closeInspector();
+                  }
+                });
+              }}
             >
               Chấp thuận
             </Button>
             <Button
               variant="danger"
               className="flex-1"
-              disabled={isPending(key)}
-              onClick={() =>
+              disabled={isPending(key) || !canDecline}
+              onClick={() => {
+                if (!trimmedReason) return;
+                const runId = activeRun.state.run_id;
+                const entryKey = entry.key;
+                const previewHash = entry.preview_hash;
+                const clickSig = targetSig;
                 void runAction(key, async () => {
-                  await client.declineInbox(activeRun.state.run_id, entry.key, entry.preview_hash, reason || undefined);
+                  await client.declineInbox(runId, entryKey, previewHash, trimmedReason);
                   await refreshActive();
-                  closeInspector();
-                })
-              }
+                  if (mountedRef.current && targetSigRef.current === clickSig) {
+                    closeInspector();
+                  }
+                });
+              }}
             >
               Từ chối
             </Button>
@@ -111,15 +139,19 @@ export function InboxInspector({ inboxKey }: { inboxKey: string }) {
             disabled={isPending(key) || !canSubmitAnswer}
             onClick={() => {
               if (!canSubmitAnswer) return;
+              const runId = activeRun.state.run_id;
+              const clickSig = targetSig;
               const payload = asSecret
                 ? { key: entry.key, preview_hash: entry.preview_hash, secret: secretValue }
                 : { key: entry.key, preview_hash: entry.preview_hash, message: message.trim() };
               setSecretValue('');
               setMessage('');
               void runAction(key, async () => {
-                await client.answerInbox(activeRun.state.run_id, payload);
+                await client.answerInbox(runId, payload);
                 await refreshActive();
-                closeInspector();
+                if (mountedRef.current && targetSigRef.current === clickSig) {
+                  closeInspector();
+                }
               });
             }}
           >

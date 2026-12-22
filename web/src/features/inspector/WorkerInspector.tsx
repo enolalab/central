@@ -17,6 +17,9 @@ export function WorkerInspector({ attemptId }: { attemptId: string }) {
   const issue = collectDriftIssues(state).find(
     (i) => i.attempt?.attempt_id === attemptId || i.candidate?.attempt_id === attemptId,
   );
+  const scopedArtifacts = artifacts.filter(
+    (a) => a.attempt_id === attemptId || (!a.attempt_id && a.task_id === attempt.task_id),
+  );
   const reviewKey = task ? `review:${task.task_id}` : '';
 
   return (
@@ -45,7 +48,7 @@ export function WorkerInspector({ attemptId }: { attemptId: string }) {
           {logs.length ? (
             logs.map((entry, idx) => (
               <div key={entry.seq ?? idx} className="break-words">
-                {entry.detail || entry.kind || statusLabel(entry.outcome)}
+                {entry.detail || entry.kind || (entry.outcome ? statusLabel(entry.outcome) : '') || '(không có chi tiết)'}
               </div>
             ))
           ) : (
@@ -54,13 +57,13 @@ export function WorkerInspector({ attemptId }: { attemptId: string }) {
         </div>
       </div>
 
-      {artifacts.length > 0 ? (
+      {scopedArtifacts.length > 0 ? (
         <div>
           <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
-            Kết quả / Artifacts ({artifacts.length})
+            Kết quả / Artifacts ({scopedArtifacts.length})
           </div>
           <div className="flex flex-col gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2.5">
-            {artifacts.map((a) => (
+            {scopedArtifacts.map((a) => (
               <div key={a.id} className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="font-mono-code min-w-0 truncate">{a.path || a.kind}</span>
                 <div className="flex shrink-0 items-center gap-1.5">

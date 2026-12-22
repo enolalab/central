@@ -1,16 +1,18 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TOKEN_STORAGE_KEY } from '../../api/token';
 import type { ProfileRecord, RunSnapshot } from '../../api/types';
 import { App } from '../../App';
+import { collectAttentionForRun } from '../../domain/attention';
 import type { DriftIssue } from '../../domain/drift';
+import { PREFS_V2_KEY } from '../../domain/preferences';
 import { CentralProvider, useCentral } from '../../state/store';
 import { DriftInspector } from '../inspector/DriftInspector';
 import { InboxInspector } from '../inspector/InboxInspector';
 import { RepoDefaultsInspector } from '../inspector/RepoDefaultsInspector';
 import { WorkerInspector } from '../inspector/WorkerInspector';
-import { AgentSettingsModal, StopConfirmModal } from '../settings/Modals';
+import { AgentSettingsModal, ConnectModal, StopConfirmModal } from '../settings/Modals';
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -150,7 +152,8 @@ function HarnessControls({
 }: {
   onSelectRepo?: string;
 }) {
-  const { selectRepo, selectRun, setModal, openInspector, inspector, mutedDriftKeys, activeRun } = useCentral();
+  const { selectRepo, selectRun, setModal, openInspector, refreshActive, inspector, mutedDriftKeys, activeRun } =
+    useCentral();
   return (
     <div>
       {onSelectRepo ? (
@@ -163,6 +166,12 @@ function HarnessControls({
       </button>
       <button type="button" onClick={() => selectRun('/repos/b', 'run-b')}>
         Select Run B
+      </button>
+      <button type="button" onClick={() => void refreshActive()}>
+        Refresh Active
+      </button>
+      <button type="button" onClick={() => setModal('connect')}>
+        Open Connect Modal
       </button>
       <button type="button" onClick={() => setModal('stop-confirm')}>
         Open Stop Modal
@@ -419,22 +428,30 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     });
   });
 
-  it('initializes InboxInspector asSecret from entry.is_secret and clears secret value on submit/unmount', async () => {
+  it('initializes InboxInspector asSecret from entry.is_secret and clears secret value on submit/switch/unmount', async () => {
     const run = makeSnapshot('run-inbox', '/repos/inbox', {
       inbox: [
         {
           key: 'q-secret',
-          kind: 'question',
-          status: 'pending',
+          kind: 'Question',
+          status: 'Pending',
           preview: 'Nhập API key của bạn',
           preview_hash: 'hash-sec',
+          is_secret: true,
+        },
+        {
+          key: 'q-secret-2',
+          kind: 'Question',
+          status: 'Pending',
+          preview: 'Nhập token thứ hai',
+          preview_hash: 'hash-sec-2',
           is_secret: true,
         },
       ],
     });
     const { calls } = setupSeededFetch({ runs: [run] });
 
-    const { unmount } = render(
+    const { rerender, unmount } = render(
       <CentralProvider>
         <HarnessControls />
         <InboxInspector inboxKey="q-secret" />
@@ -453,11 +470,34 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     const submitBtn = screen.getByRole('button', { name: 'Gửi trả lời' });
     expect(submitBtn).toBeDisabled();
 
-    await userEvent.type(input, 'sk-super-secret');
-    expect(submitBtn).toBeEnabled();
-    await userEvent.click(submitBtn);
+    // Switching inboxKey clears secretValue immediately
+    await userEvent.type(input, 'unsaved-secret');
+    expect(input.value).toBe('unsaved-secret');
+    rerender(
+      <CentralProvider>
+        <HarnessControls />
+        <InboxInspector inboxKey="q-secret-2" />
+      </CentralProvider>,
+    );
+    await waitFor(() => expect(screen.getByText('Nhập token thứ hai')).toBeInTheDocument());
+    expect((screen.getByPlaceholderText('Nhập giá trị mật...') as HTMLInputElement).value).toBe('');
 
-    expect(input.value).toBe('');
+    // Switch back and submit secret
+    rerender(
+      <CentralProvider>
+        <HarnessControls />
+        <InboxInspector inboxKey="q-secret" />
+      </CentralProvider>,
+    );
+    await waitFor(() => expect(screen.getByText('Nhập API key của bạn')).toBeInTheDocument());
+
+    const secretInput = screen.getByPlaceholderText('Nhập giá trị mật...') as HTMLInputElement;
+    await userEvent.type(secretInput, 'sk-super-secret');
+    const submitBtn2 = screen.getByRole('button', { name: 'Gửi trả lời' });
+    expect(submitBtn2).toBeEnabled();
+    await userEvent.click(submitBtn2);
+
+    expect(secretInput.value).toBe('');
     await waitFor(() => {
       const ansCall = calls.find((c) => c.url === '/v1/runs/run-inbox/inbox/answer');
       expect(ansCall?.body).toEqual({
@@ -468,6 +508,65 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     });
 
     unmount();
+  });
+
+  it('handles PascalCase Approval inbox entry: approve and trimmed required decline reason', async () => {
+    const run = makeSnapshot('run-app', '/repos/app', {
+      inbox: [
+        {
+          key: 'app-1',
+          kind: 'Approval',
+          status: 'Pending',
+          preview: 'Cho phép chạy migration?',
+          preview_hash: 'hash-app',
+        },
+      ],
+    });
+    expect(collectAttentionForRun(run, new Set())[0]?.title).toBe('Yêu cầu phê duyệt');
+
+    const { calls } = setupSeededFetch({ runs: [run] });
+
+    render(
+      <CentralProvider>
+        <HarnessControls />
+        <InboxInspector inboxKey="app-1" />
+      </CentralProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('Cho phép chạy migration?')).toBeInTheDocument());
+    expect(screen.getByText('Yêu cầu phê duyệt')).toBeInTheDocument();
+
+    const reasonInput = screen.getByPlaceholderText('Lý do từ chối (bắt buộc)');
+    const declineBtn = screen.getByRole('button', { name: 'Từ chối' });
+    const approveBtn = screen.getByRole('button', { name: 'Chấp thuận' });
+
+    // Blank / whitespace reason keeps Từ chối disabled
+    expect(declineBtn).toBeDisabled();
+    await userEvent.type(reasonInput, '   ');
+    expect(declineBtn).toBeDisabled();
+
+    // Non-empty reason enables Từ chối and sends trimmed reason
+    await userEvent.type(reasonInput, '  Không an toàn  ');
+    expect(declineBtn).toBeEnabled();
+    await userEvent.click(declineBtn);
+
+    await waitFor(() => {
+      const declineCall = calls.find((c) => c.url === '/v1/runs/run-app/inbox/decline' && c.method === 'POST');
+      expect(declineCall?.body).toEqual({
+        key: 'app-1',
+        preview_hash: 'hash-app',
+        reason: 'Không an toàn',
+      });
+    });
+
+    await userEvent.click(approveBtn);
+    await waitFor(() => {
+      const approveCall = calls.find((c) => c.url === '/v1/runs/run-app/inbox/approve' && c.method === 'POST');
+      expect(approveCall?.body).toEqual({
+        key: 'app-1',
+        preview_hash: 'hash-app',
+      });
+    });
   });
 
   it('StopConfirmModal sends string unit variant "Stop" rather than { Stop: {} }', async () => {
@@ -545,6 +644,57 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     });
   });
 
+  it('RepoDefaultsInspector does not persist localStorage defaults when setRunProfile fails and preserves dirty choice on poll', async () => {
+    let serverLeader = 'prof-leader';
+    let serverRev = 3;
+    const baseRun = makeSnapshot('run-a', '/repos/a', {
+      leader_profile: 'prof-leader',
+      worker_profile: 'prof-worker',
+    });
+    setupSeededFetch({
+      runs: [baseRun],
+      onRequest: ({ url, method }) => {
+        if (url === '/v1/runs/run-a' && method === 'GET') {
+          return jsonResponse({
+            ...baseRun,
+            revision: serverRev,
+            state: { ...baseRun.state, revision: serverRev, leader_profile: serverLeader },
+          });
+        }
+        if (url === '/v1/runs/run-a/profile' && method === 'POST') {
+          return jsonResponse({ error: { code: 'save_failed', message: 'Không thể cập nhật profile run' } }, 500);
+        }
+        return undefined;
+      },
+    });
+
+    render(
+      <CentralProvider>
+        <HarnessControls />
+        <RepoDefaultsInspector />
+      </CentralProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('active-run-id')).toHaveTextContent('run-a'));
+
+    const leaderSelect = screen.getByLabelText(/Leader mặc định/i) as HTMLSelectElement;
+    await userEvent.selectOptions(leaderSelect, 'prof-worker');
+
+    // Simulate background poll updating server leader_profile while user has unsaved selection
+    serverLeader = 'prof-leader';
+    serverRev = 4;
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh Active' }));
+    await waitFor(() => expect(leaderSelect.value).toBe('prof-worker'));
+
+    // Remote failure must surface error and NOT persist preferences in localStorage
+    await userEvent.click(screen.getByRole('button', { name: 'Lưu mặc định' }));
+    await waitFor(() => expect(screen.getByText('Không thể cập nhật profile run')).toBeInTheDocument());
+    expect(screen.queryByText(/Đã lưu cấu hình mặc định/i)).not.toBeInTheDocument();
+    const rawPrefs = localStorage.getItem(PREFS_V2_KEY);
+    const parsedPrefs = rawPrefs ? (JSON.parse(rawPrefs) as { repos?: Record<string, { defaultLeaderProfileId?: string }> }) : {};
+    expect(parsedPrefs.repos?.['/repos/a']?.defaultLeaderProfileId).toBeUndefined();
+  });
+
   it('AgentSettingsModal validates non-empty name and model before submitting', async () => {
     const run = makeSnapshot('run-s', '/repos/s');
     const { calls } = setupSeededFetch({
@@ -594,7 +744,7 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     });
   });
 
-  it('WorkerInspector displays attempt logs, artifacts with path, and Leader review action', async () => {
+  it('WorkerInspector scopes artifacts to attempt/task, formats empty logs, and supports Leader review', async () => {
     const run = makeSnapshot('run-w', '/repos/w', {
       tasks: [
         {
@@ -635,7 +785,25 @@ describe('Inspector, Modals & App Command Cockpit', () => {
         },
       ],
     });
-    const { calls } = setupSeededFetch({ runs: [run] });
+    const { calls } = setupSeededFetch({
+      runs: [run],
+      onRequest: ({ url }) => {
+        if (url === '/v1/runs/run-w/logs?limit=50&attempt=att-1') {
+          return jsonResponse({ entries: [{ seq: 1, detail: 'Worker started' }, { seq: 2 }] });
+        }
+        if (url === '/v1/runs/run-w/artifacts') {
+          return jsonResponse({
+            items: [
+              { id: 'art-1', kind: 'patch', hash: 'aaa111222333', path: 'src/main.rs', task_id: 't1', attempt_id: 'att-1' },
+              { id: 'art-2', kind: 'patch', hash: 'bbb111222333', path: 'src/other_att.rs', task_id: 't1', attempt_id: 'att-2' },
+              { id: 'art-3', kind: 'log', hash: 'ccc111222333', path: 'src/task_legacy.rs', task_id: 't1', attempt_id: null },
+              { id: 'art-4', kind: 'patch', hash: 'ddd111222333', path: 'src/other_task.rs', task_id: 't2', attempt_id: null },
+            ],
+          });
+        }
+        return undefined;
+      },
+    });
 
     render(
       <CentralProvider>
@@ -648,12 +816,212 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Open Worker' }));
 
     await waitFor(() => expect(screen.getByText('Worker started')).toBeInTheDocument());
+    expect(screen.getByText('(không có chi tiết)')).toBeInTheDocument();
+    expect(screen.getByText('Kết quả / Artifacts (2)')).toBeInTheDocument();
     expect(screen.getByText('src/main.rs')).toBeInTheDocument();
+    expect(screen.getByText('src/task_legacy.rs')).toBeInTheDocument();
+    expect(screen.queryByText('src/other_att.rs')).not.toBeInTheDocument();
+    expect(screen.queryByText('src/other_task.rs')).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: /Yêu cầu Leader xem lại/i }));
     await waitFor(() => {
       const reviewCall = calls.find((c) => c.url === '/v1/runs/run-w/leader/review' && c.method === 'POST');
       expect(reviewCall?.body).toEqual({ task: 't1', objective: 'Rà soát tiến độ và tính hợp lệ' });
     });
+  });
+
+  it('DriftInspector resets driftCheck summary on run_id change, ignores stale check completion, and shows reverified: false feedback', async () => {
+    const task = {
+      task_id: 't1',
+      plan_hash: 'p1',
+      kind: 'code',
+      objective: 'Kiểm tra stale drift',
+      status: 'AwaitingVerification',
+      depends_on: [],
+      data_depends_on: [],
+      verify: { method: 'command', criteria: ['cargo test'] },
+      criteria_hash: 'c1',
+      profile_id: null,
+      max_repair_rounds: 2,
+      repair_rounds_used: 0,
+      auto_restarts_used: 0,
+      drift_blocked: false,
+    };
+    const runA = makeSnapshot('run-a', '/repos/a', {
+      tasks: [task],
+      stale_candidates: [
+        {
+          attempt_id: 'att-1',
+          task_id: 't1',
+          bound_plan: 'p1',
+          candidate_hash: 'cand-1',
+          reuse: 'NeedsAssessment',
+          reason: 'external_drift',
+          drift_source: 'repository_head',
+          drifted_paths: ['src/auth.rs'],
+          base_world_revision: 1,
+          detected_at_world_revision: 5,
+          probe_status: 'clean',
+          conflicting_paths: [],
+          has_runnable_checks: true,
+          recommended_action: 'reverify',
+        },
+      ],
+    });
+    const runB = makeSnapshot('run-b', '/repos/b');
+
+    let resolveDriftA!: (res: Response) => void;
+    let driftCheckMode: 'sync' | 'deferred' = 'sync';
+    setupSeededFetch({
+      runs: [runA, runB],
+      onRequest: ({ url, method }) => {
+        if (url === '/v1/runs/run-a/drift/check' && method === 'POST') {
+          if (driftCheckMode === 'deferred') {
+            return new Promise<Response>((resolve) => {
+              resolveDriftA = resolve;
+            });
+          }
+          return jsonResponse({
+            observer_available: true,
+            world_state: runA.state.world_state,
+            changes_recorded: 2,
+            impacted_attempts: ['att-1'],
+          });
+        }
+        if (url === '/v1/runs/run-a/stale/att-1/reverify' && method === 'POST') {
+          return jsonResponse({
+            reverified: false,
+            has_runnable_checks: true,
+            probe: { reason: 'check_failed' },
+          });
+        }
+        return undefined;
+      },
+    });
+
+    const { rerender } = render(
+      <CentralProvider>
+        <HarnessControls />
+        <DriftInspector />
+      </CentralProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('active-run-id')).toHaveTextContent('run-a'));
+    await userEvent.click(screen.getByRole('button', { name: 'Select Run A' }));
+
+    // Normal driftCheck shows summary, then switching run resets it
+    await userEvent.click(screen.getByRole('button', { name: /Kiểm tra Drift ngay/i }));
+    await waitFor(() =>
+      expect(screen.getByText('Đã kiểm tra: 2 thay đổi mới · 1 lượt bị ảnh hưởng.')).toBeInTheDocument(),
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: 'Select Run B' }));
+    await waitFor(() => expect(screen.getByTestId('active-run-id')).toHaveTextContent('run-b'));
+    expect(screen.queryByText(/Đã kiểm tra: 2 thay đổi mới/)).not.toBeInTheDocument();
+
+    // Deferred driftCheck on run-a does not overwrite run-b after switching
+    await userEvent.click(screen.getByRole('button', { name: 'Select Run A' }));
+    await waitFor(() => expect(screen.getByTestId('active-run-id')).toHaveTextContent('run-a'));
+    driftCheckMode = 'deferred';
+    await userEvent.click(screen.getByRole('button', { name: /Kiểm tra Drift ngay/i }));
+    await userEvent.click(screen.getByRole('button', { name: 'Select Run B' }));
+    await waitFor(() => expect(screen.getByTestId('active-run-id')).toHaveTextContent('run-b'));
+
+    await act(async () => {
+      resolveDriftA(
+        jsonResponse({
+          observer_available: true,
+          world_state: runA.state.world_state,
+          changes_recorded: 9,
+          impacted_attempts: ['att-1', 'att-2'],
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(screen.queryByText(/Đã kiểm tra: 9 thay đổi mới/)).not.toBeInTheDocument();
+
+    // Reverify returning reverified: false keeps inspector open and shows notice
+    await userEvent.click(screen.getByRole('button', { name: 'Select Run A' }));
+    await waitFor(() => expect(screen.getByTestId('active-run-id')).toHaveTextContent('run-a'));
+    const candidateIssue: DriftIssue = {
+      kind: 'stale_candidate',
+      tier: 5,
+      task,
+      attempt: null,
+      candidate: runA.state.stale_candidates[0],
+      label: 'Kết quả bị drift (clean)',
+    };
+    rerender(
+      <CentralProvider>
+        <HarnessControls />
+        <DriftInspector issue={candidateIssue} />
+      </CentralProvider>,
+    );
+    await userEvent.click(screen.getByRole('button', { name: /Áp lên nền mới & chạy lại kiểm tra/i }));
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          'Không thể xác minh lại lượt chạy này — bạn có thể chọn Sửa lại hoặc Bỏ qua. (check_failed)',
+        ),
+      ).toBeInTheDocument(),
+    );
+  });
+
+  it('AgentSettingsModal displays provider and createProfile errors cleanly, and ConnectModal handles file upload & reset safely', async () => {
+    const run = makeSnapshot('run-m', '/repos/m');
+    setupSeededFetch({
+      runs: [run],
+      onRequest: ({ url, method }) => {
+        if (url === '/app/provider-settings') {
+          return jsonResponse({ error: { code: 'daemon_err', message: 'Harness tạm thời không khả dụng' } }, 503);
+        }
+        if (url === '/v1/profiles' && method === 'POST') {
+          return jsonResponse({ error: { code: 'conflict', message: 'Tên profile đã tồn tại' } }, 409);
+        }
+        return undefined;
+      },
+    });
+
+    render(
+      <CentralProvider>
+        <HarnessControls />
+        <AgentSettingsModal />
+        <ConnectModal />
+      </CentralProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('active-run-id')).toHaveTextContent('run-m'));
+
+    // AgentSettingsModal error display
+    await userEvent.click(screen.getByRole('button', { name: 'Open Agent Modal' }));
+    const agentDialog = await screen.findByRole('dialog');
+    await waitFor(() =>
+      expect(within(agentDialog).getByText('Harness tạm thời không khả dụng')).toBeInTheDocument(),
+    );
+
+    await userEvent.type(within(agentDialog).getByPlaceholderText('Tên profile'), 'Dup Profile');
+    await userEvent.type(within(agentDialog).getByPlaceholderText('model id'), 'gpt-5');
+    await userEvent.click(within(agentDialog).getByRole('button', { name: 'Tạo profile' }));
+    await waitFor(() => expect(within(agentDialog).getByText('Tên profile đã tồn tại')).toBeInTheDocument());
+
+    await userEvent.keyboard('{Escape}');
+
+    // ConnectModal file upload reads token & resets file input value
+    await userEvent.click(screen.getByRole('button', { name: 'Open Connect Modal' }));
+    const connectDialog = await screen.findByRole('dialog');
+    const fileInput = within(connectDialog).getByLabelText(/Chọn tệp khoá/i) as HTMLInputElement;
+    const tokenInput = within(connectDialog).getByLabelText('Khoá truy cập') as HTMLInputElement;
+
+    const goodFile = new File(['  file-secret-token  \n'], 'daemon.token', { type: 'text/plain' });
+    await userEvent.upload(fileInput, goodFile);
+    await waitFor(() => expect(tokenInput.value).toBe('file-secret-token'));
+    expect(fileInput.value).toBe('');
+
+    // Failing file.text() displays error cleanly and still resets input
+    const badFile = new File(['x'], 'bad.token', { type: 'text/plain' });
+    badFile.text = () => Promise.reject(new Error('Không thể đọc file'));
+    fireEvent.change(fileInput, { target: { files: [badFile] } });
+    await waitFor(() => expect(within(connectDialog).getByText('Không thể đọc file')).toBeInTheDocument());
+    expect(fileInput.value).toBe('');
   });
 });
