@@ -41,7 +41,7 @@ export function loadPreferences(): PreferencesV2 {
         theme: parsed.theme === 'light' ? 'light' : 'dark',
         selectedRepo: typeof parsed.selectedRepo === 'string' ? parsed.selectedRepo : '',
         sidebarCollapsed: Boolean(parsed.sidebarCollapsed),
-        repos: parsed.repos && typeof parsed.repos === 'object' ? parsed.repos : {},
+        repos: parsed.repos && typeof parsed.repos === 'object' && !Array.isArray(parsed.repos) ? parsed.repos : {},
       };
     }
     const rawV1 = localStorage.getItem(PREFS_V1_KEY);

@@ -64,6 +64,17 @@ describe('preferences v1 -> v2 migration', () => {
     expect(isAbsoluteRepoPath('relative/path')).toBe(false);
     expect(repoName('/home/dev/central-core')).toBe('central-core');
   });
+
+  it('rejects array repos in v2 preferences', () => {
+    localStorage.setItem(
+      PREFS_V2_KEY,
+      JSON.stringify({ version: 2, theme: 'light', selectedRepo: '/repo/a', sidebarCollapsed: true, repos: ['bad'] }),
+    );
+    const prefs = loadPreferences();
+    expect(prefs.theme).toBe('light');
+    expect(prefs.repos).toEqual({});
+    expect(Array.isArray(prefs.repos)).toBe(false);
+  });
 });
 
 describe('drift & 5-tier attention', () => {
@@ -171,6 +182,95 @@ describe('drift & 5-tier attention', () => {
     const spec = buildDriftModalSpec(issues[0], snap.state);
     expect(spec.primary.label).toContain('đặt lại bộ đếm');
     expect(shortSha('fb0d374ffa50123456')).toBe('fb0d374ffa50');
+  });
+
+  it('maps stale_candidate probe_status clean/pending to reverify and conflict/unavailable to repair', () => {
+    const snap = makeSnapshot();
+    const cases: Array<{ status: 'clean' | 'pending' | 'conflict' | 'unavailable'; expected: 'reverify' | 'repair' }> = [
+      { status: 'clean', expected: 'reverify' },
+      { status: 'pending', expected: 'reverify' },
+      { status: 'conflict', expected: 'repair' },
+      { status: 'unavailable', expected: 'repair' },
+    ];
+    for (const c of cases) {
+      const spec = buildDriftModalSpec(
+        {
+          kind: 'stale_candidate',
+          tier: 5,
+          task: null,
+          attempt: null,
+          candidate: {
+            attempt_id: `att-${c.status}`,
+            task_id: 't1',
+            bound_plan: 'p1',
+            candidate_hash: 'ch',
+            reuse: 'NeedsAssessment',
+            reason: 'external_drift',
+            drift_source: 'repository_head',
+            drifted_paths: ['src/a.rs'],
+            base_world_revision: 1,
+            detected_at_world_revision: 2,
+            probe_status: c.status,
+            conflicting_paths: c.status === 'conflict' ? ['src/a.rs'] : [],
+            has_runnable_checks: true,
+            recommended_action: c.expected,
+          },
+          label: `Drift (${c.status})`,
+        },
+        snap.state,
+      );
+      expect(spec.primary.action).toBe(c.expected);
+    }
+  });
+
+  it('hides postCompletion live_stale drift issue when its mute key is present', () => {
+    const snap = makeSnapshot({
+      tasks: [
+        {
+          task_id: 't-post',
+          plan_hash: 'p1',
+          kind: 'Implementation',
+          objective: 'Post completion check',
+          status: 'AwaitingVerification',
+          depends_on: [],
+          data_depends_on: [],
+          verify: { method: 'manual', criteria: [] },
+          criteria_hash: 'c1',
+          profile_id: null,
+          max_repair_rounds: 1,
+          repair_rounds_used: 0,
+          auto_restarts_used: 0,
+          drift_blocked: false,
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-post',
+          task_id: 't-post',
+          plan_hash: 'p1',
+          status: 'Completed',
+          profile_id: null,
+          created_at: 10,
+          session: null,
+          validity: 'stale',
+          drift_reason: 'direct_path_overlap',
+          drift_source: 'repository_head',
+          drifted_paths: ['src/post.rs'],
+          base_world_revision: 1,
+          detected_at_world_revision: 3,
+          auto_cancel_requested: false,
+          recommended_action: 'restart_with_handover',
+          predecessor: null,
+        },
+      ],
+    });
+
+    const unmuted = collectAttentionForRun(snap, new Set());
+    expect(unmuted).toHaveLength(1);
+    expect(unmuted[0].driftIssue?.postCompletion).toBe(true);
+
+    const muted = collectAttentionForRun(snap, new Set([driftMuteKey('att-post', 3)]));
+    expect(muted).toHaveLength(0);
   });
 });
 

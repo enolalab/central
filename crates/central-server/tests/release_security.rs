@@ -7,6 +7,17 @@ mod common;
 
 use common::*;
 
+const EXPECTED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+
+fn header_value<'a>(raw_head: &'a str, name: &str) -> Option<&'a str> {
+    raw_head.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then_some(value.trim())
+    })
+}
+
 #[test]
 fn provider_settings_are_owner_only_and_preserve_existing_configuration() {
     let dir = state_dir("sec-provider-settings");
@@ -130,14 +141,29 @@ fn release_serves_workspace_but_keeps_api_authenticated() {
     assert_eq!(status, 200, "workspace entry point: {body}");
     assert!(body.contains("/app/assets/app.js"));
     assert!(body.contains("/app/assets/app.css"));
-    let index_head = head.to_ascii_lowercase();
-    assert!(
-        index_head.contains(
-            "content-security-policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
-        ),
-        "index CSP header mismatch: {index_head}"
+    assert_eq!(
+        header_value(&head, "content-security-policy"),
+        Some(EXPECTED_CSP),
+        "index CSP header mismatch: {head}"
     );
-    for legacy in ["/app/office.svg", "/app/workspace.js", "/app/design.css"] {
+    assert_eq!(
+        header_value(&head, "cache-control"),
+        Some("no-store"),
+        "index cache-control mismatch: {head}"
+    );
+    assert_eq!(
+        header_value(&head, "referrer-policy"),
+        Some("no-referrer"),
+        "index referrer-policy mismatch: {head}"
+    );
+    for legacy in [
+        "/app/office.svg",
+        "/app/workspace.js",
+        "/app/workspace.css",
+        "/app/design.css",
+        "/app/vendor/marked.js",
+        "/app/vendor/purify.js",
+    ] {
         let (status, body) = http("GET", &server.addr, legacy, None, None, &[]);
         assert_eq!(status, 404, "legacy asset {legacy} should be removed: {body}");
     }
@@ -210,8 +236,8 @@ fn shutdown_is_owner_only() {
 }
 
 #[test]
-fn vendor_markdown_assets_are_served_with_csp_and_referenced_by_index() {
-    let dir = state_dir("sec-vendor-markdown");
+fn bundled_web_assets_are_served_with_csp_and_referenced_by_index() {
+    let dir = state_dir("sec-bundled-web");
     let server = start_server_in(&dir, false);
     let (status, _, index) = http_full("GET", &server.addr, "/app", None, None, &[]);
     assert_eq!(status, 200, "workspace entry point: {index}");
@@ -223,28 +249,30 @@ fn vendor_markdown_assets_are_served_with_csp_and_referenced_by_index() {
         index.contains("/app/assets/app.css"),
         "index references bundled app.css"
     );
-    let expected_csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
     for (path, content_type, marker) in [
         ("/app/assets/app.js", "text/javascript", Some("DOMPurify")),
         ("/app/assets/app.css", "text/css", None),
     ] {
         let (status, head, body) = http_full("GET", &server.addr, path, None, None, &[]);
         assert_eq!(status, 200, "bundled asset {path}: {body}");
-        let head = head.to_ascii_lowercase();
         assert!(
-            head.contains(&format!("content-type: {content_type}")),
+            header_value(&head, "content-type")
+                .is_some_and(|v| v.to_ascii_lowercase().starts_with(content_type)),
             "bundled asset {path} content-type: {head}"
         );
-        assert!(
-            head.contains(&format!("content-security-policy: {expected_csp}")),
+        let csp = header_value(&head, "content-security-policy");
+        assert_eq!(
+            csp,
+            Some(EXPECTED_CSP),
             "bundled asset {path} CSP header: {head}"
         );
         assert!(
-            !head.contains("'unsafe-inline'"),
+            !csp.unwrap().contains("'unsafe-inline'"),
             "bundled asset {path} CSP forbids unsafe-inline: {head}"
         );
-        assert!(
-            head.contains("x-content-type-options: nosniff"),
+        assert_eq!(
+            header_value(&head, "x-content-type-options"),
+            Some("nosniff"),
             "bundled asset {path} nosniff: {head}"
         );
         assert!(body.len() > 1000, "bundled asset {path} body too small");

@@ -188,7 +188,7 @@ export function buildDriftModalSpec(issue: DriftIssue, state: RunStateView): Dri
     };
   }
   if (issue.kind === 'stale_candidate' && issue.candidate) {
-    if (issue.candidate.probe_status === 'clean') {
+    if (issue.candidate.probe_status === 'clean' || issue.candidate.probe_status === 'pending') {
       return {
         title: 'Đánh giá lại kết quả trên nền mới',
         headRef,

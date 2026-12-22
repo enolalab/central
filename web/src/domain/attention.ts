@@ -63,7 +63,7 @@ export function collectAttentionForRun(
   }
 
   for (const issue of collectDriftIssues(state)) {
-    if (issue.kind === 'live_stale' && !issue.postCompletion && issue.attempt && isDriftMuted(issue.attempt, state, mutedKeys)) {
+    if (issue.kind === 'live_stale' && issue.attempt && isDriftMuted(issue.attempt, state, mutedKeys)) {
       continue;
     }
     items.push({

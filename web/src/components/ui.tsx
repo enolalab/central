@@ -1,12 +1,13 @@
-import * as Dialog from '@radix-ui/react-dialog';
 import { X } from 'lucide-react';
+import { useEffect, useId, useRef } from 'react';
 import type React from 'react';
+import { createPortal } from 'react-dom';
 
 export function cn(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(' ');
 }
 
-export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+export interface ButtonProps extends React.ComponentProps<'button'> {
   variant?: 'primary' | 'secondary' | 'danger' | 'ghost';
   size?: 'sm' | 'md';
 }
@@ -83,10 +84,14 @@ export function StatusDot({
   tone,
   className,
   title,
+  role,
+  'aria-label': ariaLabel,
 }: {
   tone: 'teal' | 'indigo' | 'amber' | 'red' | 'muted';
   className?: string;
   title?: string;
+  role?: React.AriaRole;
+  'aria-label'?: string;
 }) {
   const color =
     tone === 'teal'
@@ -98,7 +103,14 @@ export function StatusDot({
           : tone === 'red'
             ? 'bg-[var(--red)]'
             : 'bg-[var(--muted)]';
-  return <span title={title} className={cn('inline-block h-2 w-2 shrink-0 rounded-full', color, className)} />;
+  return (
+    <span
+      title={title}
+      role={role}
+      aria-label={ariaLabel}
+      className={cn('inline-block h-2 w-2 shrink-0 rounded-full', color, className)}
+    />
+  );
 }
 
 export function Kbd({ children }: { children: React.ReactNode }) {
@@ -142,34 +154,72 @@ export function DialogFrame({
   widthClass?: string;
   children: React.ReactNode;
 }) {
-  return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-40 bg-[var(--backdrop)] backdrop-blur-[1px]" />
-        <Dialog.Content
-          className={cn(
-            'fixed left-1/2 top-1/2 z-50 w-[calc(100%-24px)] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-[var(--line-strong)] bg-[var(--surface)] p-5 shadow-2xl max-h-[88dvh] overflow-y-auto',
-            widthClass,
-          )}
-        >
-          <div className="mb-4 flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <Dialog.Title className="text-[15px] font-semibold text-[var(--ink)]">{title}</Dialog.Title>
-              {description ? (
-                <Dialog.Description className="mt-0.5 text-xs text-[var(--muted)]">
-                  {description}
-                </Dialog.Description>
-              ) : null}
-            </div>
-            <Dialog.Close asChild>
-              <Button variant="ghost" size="sm" aria-label="Đóng">
-                <X className="h-4 w-4" />
-              </Button>
-            </Dialog.Close>
+  const titleId = useId();
+  const descId = useId();
+  const contentRef = useRef<HTMLDivElement>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+
+  useEffect(() => {
+    if (!open) return;
+    const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (contentRef.current && !contentRef.current.contains(document.activeElement)) {
+      contentRef.current.focus();
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onOpenChangeRef.current(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      if (prevActive && prevActive.isConnected) {
+        prevActive.focus();
+      }
+    };
+  }, [open]);
+
+  if (!open) return null;
+
+  return createPortal(
+    <>
+      <div
+        aria-hidden="true"
+        onClick={() => onOpenChange(false)}
+        className="fixed inset-0 z-40 bg-[var(--backdrop)] backdrop-blur-[1px]"
+      />
+      <div
+        ref={contentRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={description ? descId : undefined}
+        tabIndex={-1}
+        className={cn(
+          'fixed left-1/2 top-1/2 z-50 w-[calc(100%-24px)] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-[var(--line-strong)] bg-[var(--surface)] p-5 shadow-2xl max-h-[88dvh] overflow-y-auto outline-none',
+          widthClass,
+        )}
+      >
+        <div className="mb-4 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2 id={titleId} className="text-[15px] font-semibold text-[var(--ink)]">
+              {title}
+            </h2>
+            {description ? (
+              <p id={descId} className="mt-0.5 text-xs text-[var(--muted)]">
+                {description}
+              </p>
+            ) : null}
           </div>
-          {children}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+          <Button variant="ghost" size="sm" aria-label="Đóng" onClick={() => onOpenChange(false)}>
+            <X className="h-4 w-4" />
+          </Button>
+        </div>
+        {children}
+      </div>
+    </>,
+    document.body,
   );
 }

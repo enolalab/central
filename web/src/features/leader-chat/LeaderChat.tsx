@@ -243,14 +243,24 @@ export function LeaderChat() {
             </Button>
           ) : null}
           {planning ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={waitingLeader || isPending(actionKey)}
-              onClick={() => void submit('plan', draft.trim() || 'Lập ngay với giả định hợp lý', true)}
-            >
-              Lập ngay với giả định
-            </Button>
+            <>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={waitingLeader || isPending(actionKey)}
+                onClick={() => void submit('discuss', draft.trim() || 'Quay lại thảo luận về yêu cầu này')}
+              >
+                Quay lại thảo luận
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={waitingLeader || isPending(actionKey)}
+                onClick={() => void submit('plan', draft.trim() || 'Lập ngay với giả định hợp lý', true)}
+              >
+                Lập ngay với giả định
+              </Button>
+            </>
           ) : null}
           <Button
             type="submit"

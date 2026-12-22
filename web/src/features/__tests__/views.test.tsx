@@ -586,4 +586,54 @@ describe('Center phase views', () => {
     });
     expect(screen.queryByText(/stale_diff_result/)).not.toBeInTheDocument();
   });
+
+  it('renders Quay lại thảo luận when planning and submits intent discuss', async () => {
+    const snap = makeSnapshot({
+      pending_plan: null,
+      leader_discussion: [
+        {
+          attempt_id: 'lead-plan-1',
+          intent: 'plan',
+          user: 'Lập kế hoạch',
+          reply: 'Bạn muốn ưu tiên phần nào?',
+          proposal: null,
+          error: null,
+          status: 'Completed',
+        },
+      ],
+    });
+
+    const postedBodies: unknown[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/meta') return jsonResponse({ api: 'v1', version: '1', instance_epoch: 'ep-1' });
+      if (url === '/v1/profiles') return jsonResponse({ items: [] });
+      if (url === '/app/models') return jsonResponse({ items: [] });
+      if (url.startsWith('/v1/runs?')) return jsonResponse({ items: [{ run_id: 'run-1' }], next_cursor: null });
+      if (url === '/v1/runs/run-1') return jsonResponse(snap);
+      if (url.includes('/leader-chat')) {
+        postedBodies.push(init?.body ? JSON.parse(String(init.body)) : null);
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes('/chat')) return jsonResponse({ items: [] });
+      if (url.includes('/leader-workspace-access')) return jsonResponse({ readable: true });
+      if (url.includes('/artifacts')) return jsonResponse({ items: [] });
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    sessionStorage.setItem('central.session.token.v1', 'tok-123');
+
+    render(
+      <CentralProvider>
+        <LeaderChat />
+      </CentralProvider>,
+    );
+
+    const backBtn = await screen.findByRole('button', { name: 'Quay lại thảo luận' });
+    await userEvent.click(backBtn);
+    await waitFor(() => {
+      expect(postedBodies).toHaveLength(1);
+    });
+    expect(postedBodies[0]).toMatchObject({ intent: 'discuss' });
+  });
 });

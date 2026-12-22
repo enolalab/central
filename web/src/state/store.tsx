@@ -348,6 +348,10 @@ export function CentralProvider({ children }: { children: ReactNode }) {
       setRepos((prev) => {
         const repo = prev[snap.state.repository];
         if (!repo) return prev;
+        const current = repo.leaderAccess;
+        if (current && current.readable === accessRes.readable && current.reason === accessRes.reason) {
+          return prev;
+        }
         return { ...prev, [snap.state.repository]: { ...repo, leaderAccess: accessRes } };
       });
     }
@@ -406,6 +410,19 @@ export function CentralProvider({ children }: { children: ReactNode }) {
     setToken('');
     setConnected(false);
     setSnapshots({});
+    setRepos((prev) => {
+      let changed = false;
+      const next: Record<string, RepoRuntime> = {};
+      for (const [path, repo] of Object.entries(prev)) {
+        if (repo.leaderAccess !== null) {
+          changed = true;
+          next[path] = { ...repo, leaderAccess: null };
+        } else {
+          next[path] = repo;
+        }
+      }
+      return changed ? next : prev;
+    });
     setChat([]);
     setLogs([]);
     setArtifacts([]);

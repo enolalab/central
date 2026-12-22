@@ -46,7 +46,31 @@ export function ConnectModal() {
       title="Kết nối Central"
       description="Nhập khoá truy cập hoặc chọn tệp daemon.token. Khoá chỉ giữ trong phiên tab này (sessionStorage)."
     >
-      <div className="flex flex-col gap-3">
+      <form
+        className="flex flex-col gap-3"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (submitting || !input.trim()) return;
+          const targetToken = input;
+          setSubmitting(true);
+          setErr('');
+          try {
+            await connect(targetToken);
+            if (mountedRef.current && modalRef.current === 'connect') {
+              setInput('');
+              setModal('none');
+            }
+          } catch (submitErr) {
+            if (mountedRef.current && modalRef.current === 'connect') {
+              setErr(submitErr instanceof Error ? submitErr.message : 'Không thể kết nối.');
+            }
+          } finally {
+            if (mountedRef.current) {
+              setSubmitting(false);
+            }
+          }
+        }}
+      >
         <label className="flex flex-col gap-1 text-xs">
           <span className="text-[var(--muted)]">Khoá truy cập</span>
           <input
@@ -85,33 +109,10 @@ export function ConnectModal() {
           />
         </label>
         {err ? <p className="text-xs text-[var(--red-text)]">{err}</p> : null}
-        <Button
-          variant="primary"
-          disabled={submitting || !input.trim()}
-          onClick={async () => {
-            const targetToken = input;
-            setSubmitting(true);
-            setErr('');
-            try {
-              await connect(targetToken);
-              if (mountedRef.current && modalRef.current === 'connect') {
-                setInput('');
-                setModal('none');
-              }
-            } catch (e) {
-              if (mountedRef.current && modalRef.current === 'connect') {
-                setErr(e instanceof Error ? e.message : 'Không thể kết nối.');
-              }
-            } finally {
-              if (mountedRef.current) {
-                setSubmitting(false);
-              }
-            }
-          }}
-        >
+        <Button type="submit" variant="primary" disabled={submitting || !input.trim()}>
           {submitting ? 'Đang kết nối...' : 'Kết nối'}
         </Button>
-      </div>
+      </form>
     </DialogFrame>
   );
 }
@@ -134,7 +135,20 @@ export function AddRepoModal() {
       title="Mở repository"
       description="Nhập đường dẫn tuyệt đối tới thư mục Git trên máy."
     >
-      <div className="flex flex-col gap-3">
+      <form
+        className="flex flex-col gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const trimmed = path.trim();
+          if (!isAbsoluteRepoPath(trimmed)) {
+            setErr('Vui lòng nhập đường dẫn đầy đủ đến thư mục Git trên máy.');
+            return;
+          }
+          addRepo(trimmed);
+          setPath('');
+          setModal('none');
+        }}
+      >
         <input
           autoFocus
           value={path}
@@ -146,22 +160,10 @@ export function AddRepoModal() {
           className="font-mono-code rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-3 py-2 text-xs"
         />
         {err ? <p className="text-xs text-[var(--red-text)]">{err}</p> : null}
-        <Button
-          variant="primary"
-          onClick={() => {
-            const trimmed = path.trim();
-            if (!isAbsoluteRepoPath(trimmed)) {
-              setErr('Vui lòng nhập đường dẫn đầy đủ đến thư mục Git trên máy.');
-              return;
-            }
-            addRepo(trimmed);
-            setPath('');
-            setModal('none');
-          }}
-        >
+        <Button type="submit" variant="primary">
           Mở repo
         </Button>
-      </div>
+      </form>
     </DialogFrame>
   );
 }
@@ -226,7 +228,31 @@ export function AgentSettingsModal() {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3 sm:grid-cols-3">
+        <form
+          className="grid grid-cols-1 gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3 sm:grid-cols-3"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (submitting) return;
+            const trimmedName = name.trim();
+            const trimmedModel = model.trim();
+            if (!trimmedName || !trimmedModel) {
+              setErr('Vui lòng nhập tên profile và model id.');
+              return;
+            }
+            setSubmitting(true);
+            setErr('');
+            try {
+              await client.createProfile({ name: trimmedName, provider, model: trimmedModel });
+              setName('');
+              setModel('');
+              await loadCatalog();
+            } catch (submitErr) {
+              setErr(submitErr instanceof Error ? submitErr.message : 'Không thể tạo profile.');
+            } finally {
+              setSubmitting(false);
+            }
+          }}
+        >
           <input
             value={name}
             onChange={(e) => {
@@ -247,7 +273,6 @@ export function AgentSettingsModal() {
             <option value="codex">codex</option>
             <option value="muse">muse</option>
             <option value="opencode">opencode</option>
-            <option value="fake">fake</option>
           </select>
           <input
             value={model}
@@ -258,36 +283,11 @@ export function AgentSettingsModal() {
             placeholder="model id"
             className="font-mono-code rounded-md border border-[var(--line-strong)] bg-[var(--surface)] px-2.5 py-1.5"
           />
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={submitting}
-            className="sm:col-span-3"
-            onClick={async () => {
-              const trimmedName = name.trim();
-              const trimmedModel = model.trim();
-              if (!trimmedName || !trimmedModel) {
-                setErr('Vui lòng nhập tên profile và model id.');
-                return;
-              }
-              setSubmitting(true);
-              setErr('');
-              try {
-                await client.createProfile({ name: trimmedName, provider, model: trimmedModel });
-                setName('');
-                setModel('');
-                await loadCatalog();
-              } catch (e) {
-                setErr(e instanceof Error ? e.message : 'Không thể tạo profile.');
-              } finally {
-                setSubmitting(false);
-              }
-            }}
-          >
+          <Button type="submit" size="sm" variant="primary" disabled={submitting} className="sm:col-span-3">
             {submitting ? 'Đang tạo...' : 'Tạo profile'}
           </Button>
           {err ? <p className="text-[var(--red-text)] sm:col-span-3">{err}</p> : null}
-        </div>
+        </form>
 
         {providersErr ? <p className="text-[var(--red-text)]">{providersErr}</p> : null}
 

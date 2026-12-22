@@ -524,4 +524,56 @@ describe('Navigation shell', () => {
     expect(screen.getByTestId('theme')).toHaveTextContent('light');
     expect(screen.getByTestId('modal')).toHaveTextContent('none');
   });
+
+  it('aggregates attention count and worst tone across all runs of a repo including non-active runs', async () => {
+    const activeRun = makeSnapshot('run-active', '/repos/multi', {
+      control: 'Running',
+      inbox: [
+        {
+          key: 'in-1',
+          kind: 'approval',
+          status: 'Pending',
+          preview: 'Approve?',
+          preview_hash: 'h1',
+        },
+      ],
+    });
+    const backgroundRun = makeSnapshot('run-bg', '/repos/multi', {
+      control: 'Running',
+      tasks: [
+        {
+          task_id: 't-bg',
+          plan_hash: 'p1',
+          kind: 'code',
+          objective: 'Blocked in background run',
+          status: 'Running',
+          depends_on: [],
+          data_depends_on: [],
+          verify: { method: 'cmd', criteria: [] },
+          criteria_hash: 'c1',
+          profile_id: null,
+          max_repair_rounds: 1,
+          repair_rounds_used: 0,
+          auto_restarts_used: 1,
+          drift_blocked: true,
+        },
+      ],
+    });
+
+    setupSeededFetch({ runs: [activeRun, backgroundRun] });
+
+    render(
+      <CentralProvider>
+        <Sidebar />
+      </CentralProvider>,
+    );
+
+    const repoBtn = await screen.findByTitle('/repos/multi');
+    await waitFor(() => {
+      expect(within(repoBtn).getByText('2')).toBeInTheDocument();
+    });
+    const badge = within(repoBtn).getByText('2');
+    expect(badge.className).toContain('bg-[var(--red-soft)]');
+    expect(screen.getByRole('status', { name: 'Đã kết nối' })).toBeInTheDocument();
+  });
 });

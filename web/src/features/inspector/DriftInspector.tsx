@@ -36,11 +36,22 @@ function PolicyForm() {
   const { activeRun, client, runAction, isPending, errors, refreshActive } = useCentral();
   const state = activeRun?.state;
   const policy = state?.drift_policy;
-  const [autoCancel, setAutoCancel] = useState(Boolean(policy?.auto_cancel_on_stale));
-  const [maxRestarts, setMaxRestarts] = useState(String(policy?.max_auto_restarts_per_task ?? 2));
+  const serverAutoCancel = Boolean(policy?.auto_cancel_on_stale);
+  const serverMaxRestarts = String(policy?.max_auto_restarts_per_task ?? 2);
+  const policySig = `${serverAutoCancel}:${serverMaxRestarts}`;
+  const [syncedPolicySig, setSyncedPolicySig] = useState(policySig);
+  const [dirty, setDirty] = useState(false);
+  const [autoCancel, setAutoCancel] = useState(serverAutoCancel);
+  const [maxRestarts, setMaxRestarts] = useState(serverMaxRestarts);
   const [savedMsg, setSavedMsg] = useState('');
   const [localErr, setLocalErr] = useState('');
   const key = `policy:${state?.run_id ?? 'none'}`;
+
+  if (!dirty && policySig !== syncedPolicySig) {
+    setSyncedPolicySig(policySig);
+    setAutoCancel(serverAutoCancel);
+    setMaxRestarts(serverMaxRestarts);
+  }
 
   if (!state) return null;
 
@@ -55,6 +66,7 @@ function PolicyForm() {
           checked={autoCancel}
           onChange={(e) => {
             setAutoCancel(e.target.checked);
+            setDirty(true);
             setSavedMsg('');
           }}
         />
@@ -70,6 +82,7 @@ function PolicyForm() {
           value={maxRestarts}
           onChange={(e) => {
             setMaxRestarts(e.target.value);
+            setDirty(true);
             setSavedMsg('');
             setLocalErr('');
           }}
@@ -92,6 +105,8 @@ function PolicyForm() {
               max_auto_restarts_per_task: parsed,
             });
             await refreshActive();
+            setDirty(false);
+            setSyncedPolicySig(`${autoCancel}:${parsed}`);
             setSavedMsg('Đã lưu chính sách Drift.');
           });
         }}

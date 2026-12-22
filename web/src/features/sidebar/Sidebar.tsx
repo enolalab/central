@@ -5,6 +5,14 @@ import { statusLabel } from '../../domain/drift';
 import { repoName } from '../../domain/preferences';
 import { useCentral } from '../../state/store';
 
+const TONE_RANK: Record<'red' | 'amber' | 'indigo' | 'teal' | 'muted', number> = {
+  muted: 0,
+  teal: 1,
+  indigo: 2,
+  amber: 3,
+  red: 4,
+};
+
 export function Sidebar() {
   const {
     connected,
@@ -34,7 +42,12 @@ export function Sidebar() {
         <div className="flex items-center gap-2">
           <span className="inline-block h-2.5 w-2.5 rotate-45 rounded-[2px] bg-[var(--indigo)]" />
           <span className="text-[13.5px] font-bold tracking-tight">Central</span>
-          <StatusDot tone={connected ? 'teal' : 'muted'} title={connected ? 'Đã kết nối' : 'Chưa kết nối'} />
+          <StatusDot
+            tone={connected ? 'teal' : 'muted'}
+            title={connected ? 'Đã kết nối' : 'Chưa kết nối'}
+            role="status"
+            aria-label={connected ? 'Đã kết nối' : 'Chưa kết nối'}
+          />
         </div>
         <button
           type="button"
@@ -80,8 +93,15 @@ export function Sidebar() {
         {repoList.map((repo) => {
           const isSelected = centerView === 'repo' && selectedRepo === repo.repository;
           const activeSnap = repo.activeRunId ? snapshots[repo.activeRunId] : undefined;
-          const tone = repoTone(activeSnap, mutedDriftKeys);
-          const count = activeSnap ? collectAttentionForRun(activeSnap, mutedDriftKeys).length : 0;
+          let tone: 'red' | 'amber' | 'indigo' | 'teal' | 'muted' = 'muted';
+          let count = 0;
+          for (const rid of repo.runIds) {
+            const snap = snapshots[rid];
+            if (!snap) continue;
+            const snapTone = repoTone(snap, mutedDriftKeys);
+            if (TONE_RANK[snapTone] > TONE_RANK[tone]) tone = snapTone;
+            count += collectAttentionForRun(snap, mutedDriftKeys).length;
+          }
           const leaderProfileId =
             activeSnap?.state.leader_profile ?? prefs.repos[repo.repository]?.defaultLeaderProfileId ?? null;
           const leaderProfile = profiles.find((p) => p.profile_id === leaderProfileId);
