@@ -94,7 +94,7 @@ export function ContextBar() {
             disabled={isPending(`control:${activeRun.state.run_id}`)}
             onClick={() =>
               void runAction(`control:${activeRun.state.run_id}`, async () => {
-                await client.sendCommand({ Resume: {} }, activeRun);
+                await client.sendCommand('Resume', activeRun);
                 await refreshActive();
               })
             }

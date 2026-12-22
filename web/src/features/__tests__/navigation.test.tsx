@@ -320,11 +320,11 @@ describe('Navigation shell', () => {
 
     await waitFor(() => {
       expect(screen.getByText(/Leader: Leader One/)).toBeInTheDocument();
+      expect(screen.getByText('✓ đọc mã')).toBeInTheDocument();
     });
 
     // Breadcrumb & badges.
     expect(screen.getByText('/ Run #1')).toBeInTheDocument();
-    expect(screen.getByText('✓ đọc mã')).toBeInTheDocument();
     expect(screen.getByText(/HEAD abcdef1 · 1 drift/)).toBeInTheDocument();
     expect(screen.getByText(/900 tok/)).toBeInTheDocument();
 
@@ -341,7 +341,7 @@ describe('Navigation shell', () => {
     await userEvent.click(resumeBtn);
     expect(resumeBtn).toBeDisabled();
     expect(sentCommands).toHaveLength(1);
-    expect(sentCommands[0]).toMatchObject({ command: { Resume: {} } });
+    expect(sentCommands[0]).toMatchObject({ command: 'Resume' });
 
     // Resolve Resume -> run transitions to Running -> Stop button appears.
     currentControl = 'Running';

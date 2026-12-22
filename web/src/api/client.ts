@@ -128,7 +128,7 @@ export function createApiClient(getToken: () => string, fetchImpl: typeof fetch 
       enable_catalog_models?: boolean;
       revision?: string | null;
     }) => request<ProviderSettingsSaveResult>('/app/provider-settings', body, 'POST'),
-    sendCommand: (command: Record<string, unknown>, snapshot?: RunSnapshot | null) => {
+    sendCommand: (command: string | Record<string, unknown>, snapshot?: RunSnapshot | null) => {
       const suffix = snapshot ? `?run=${encodeURIComponent(snapshot.state.run_id)}` : '';
       return request<{ run_id?: string; revision?: number; result?: string }>(`/v1/commands${suffix}`, {
         id: crypto.randomUUID(),
