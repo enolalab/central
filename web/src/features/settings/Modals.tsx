@@ -1,0 +1,317 @@
+import { useEffect, useState } from 'react';
+import type { ProviderSettingItem } from '../../api/types';
+import { Badge, Button, DialogFrame } from '../../components/ui';
+import { isAbsoluteRepoPath } from '../../domain/preferences';
+import { useCentral } from '../../state/store';
+
+export function ConnectModal() {
+  const { modal, setModal, connect } = useCentral();
+  const [input, setInput] = useState('');
+  const [err, setErr] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  return (
+    <DialogFrame
+      open={modal === 'connect'}
+      onOpenChange={(open) => {
+        if (!open) {
+          setInput('');
+          setErr('');
+        }
+        setModal(open ? 'connect' : 'none');
+      }}
+      title="Kết nối Central"
+      description="Nhập khoá truy cập hoặc chọn tệp daemon.token. Khoá chỉ giữ trong phiên tab này (sessionStorage)."
+    >
+      <div className="flex flex-col gap-3">
+        <label className="flex flex-col gap-1 text-xs">
+          <span className="text-[var(--muted)]">Khoá truy cập</span>
+          <input
+            type="password"
+            autoComplete="off"
+            value={input}
+            onChange={(e) => {
+              setInput(e.target.value);
+              setErr('');
+            }}
+            className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-3 py-2 text-sm"
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-xs">
+          <span className="text-[var(--muted)]">Chọn tệp khoá (daemon.token)</span>
+          <input
+            type="file"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              if (file) {
+                setInput((await file.text()).trim());
+                setErr('');
+              }
+            }}
+            className="text-xs text-[var(--muted)]"
+          />
+        </label>
+        {err ? <p className="text-xs text-[var(--red-text)]">{err}</p> : null}
+        <Button
+          variant="primary"
+          disabled={submitting || !input.trim()}
+          onClick={async () => {
+            setSubmitting(true);
+            setErr('');
+            try {
+              await connect(input);
+              setInput('');
+              setModal('none');
+            } catch (e) {
+              setErr(e instanceof Error ? e.message : 'Không thể kết nối.');
+            } finally {
+              setSubmitting(false);
+            }
+          }}
+        >
+          {submitting ? 'Đang kết nối...' : 'Kết nối'}
+        </Button>
+      </div>
+    </DialogFrame>
+  );
+}
+
+export function AddRepoModal() {
+  const { modal, setModal, addRepo } = useCentral();
+  const [path, setPath] = useState('');
+  const [err, setErr] = useState('');
+
+  return (
+    <DialogFrame
+      open={modal === 'add-repo'}
+      onOpenChange={(open) => {
+        if (!open) {
+          setPath('');
+          setErr('');
+        }
+        setModal(open ? 'add-repo' : 'none');
+      }}
+      title="Mở repository"
+      description="Nhập đường dẫn tuyệt đối tới thư mục Git trên máy."
+    >
+      <div className="flex flex-col gap-3">
+        <input
+          autoFocus
+          value={path}
+          onChange={(e) => {
+            setPath(e.target.value);
+            setErr('');
+          }}
+          placeholder="/home/ban/Code/project"
+          className="font-mono-code rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-3 py-2 text-xs"
+        />
+        {err ? <p className="text-xs text-[var(--red-text)]">{err}</p> : null}
+        <Button
+          variant="primary"
+          onClick={() => {
+            const trimmed = path.trim();
+            if (!isAbsoluteRepoPath(trimmed)) {
+              setErr('Vui lòng nhập đường dẫn đầy đủ đến thư mục Git trên máy.');
+              return;
+            }
+            addRepo(trimmed);
+            setPath('');
+            setModal('none');
+          }}
+        >
+          Mở repo
+        </Button>
+      </div>
+    </DialogFrame>
+  );
+}
+
+export function AgentSettingsModal() {
+  const { modal, setModal, profiles, client, loadCatalog, connected } = useCentral();
+  const [providers, setProviders] = useState<ProviderSettingItem[]>([]);
+  const [providersErr, setProvidersErr] = useState('');
+  const [name, setName] = useState('');
+  const [provider, setProvider] = useState('codex');
+  const [model, setModel] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [err, setErr] = useState('');
+
+  useEffect(() => {
+    if (modal !== 'agent-settings' || !connected) return;
+    let cancelled = false;
+    setProvidersErr('');
+    void client
+      .listProviderSettings()
+      .then((res) => {
+        if (!cancelled) setProviders(res.items);
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setProviders([]);
+          setProvidersErr(e instanceof Error ? e.message : 'Không thể tải cấu hình harness.');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, connected, modal]);
+
+  return (
+    <DialogFrame
+      open={modal === 'agent-settings'}
+      onOpenChange={(open) => {
+        if (!open) setErr('');
+        setModal(open ? 'agent-settings' : 'none');
+      }}
+      title="Cài đặt Agent & Profiles"
+      widthClass="max-w-xl"
+    >
+      <div className="flex flex-col gap-4 text-xs">
+        <div>
+          <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
+            Profiles ({profiles.length})
+          </div>
+          <div className="flex max-h-40 flex-col gap-1 overflow-y-auto">
+            {profiles.map((p) => (
+              <div
+                key={p.profile_id}
+                className="flex items-center justify-between rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5"
+              >
+                <span className="font-semibold">{p.name}</span>
+                <span className="font-mono-code text-[var(--muted)]">
+                  {p.provider} · {p.model}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3 sm:grid-cols-3">
+          <input
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              setErr('');
+            }}
+            placeholder="Tên profile"
+            className="rounded-md border border-[var(--line-strong)] bg-[var(--surface)] px-2.5 py-1.5"
+          />
+          <select
+            value={provider}
+            onChange={(e) => {
+              setProvider(e.target.value);
+              setErr('');
+            }}
+            className="rounded-md border border-[var(--line-strong)] bg-[var(--surface)] px-2.5 py-1.5"
+          >
+            <option value="codex">codex</option>
+            <option value="muse">muse</option>
+            <option value="opencode">opencode</option>
+            <option value="fake">fake</option>
+          </select>
+          <input
+            value={model}
+            onChange={(e) => {
+              setModel(e.target.value);
+              setErr('');
+            }}
+            placeholder="model id"
+            className="font-mono-code rounded-md border border-[var(--line-strong)] bg-[var(--surface)] px-2.5 py-1.5"
+          />
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={submitting}
+            className="sm:col-span-3"
+            onClick={async () => {
+              const trimmedName = name.trim();
+              const trimmedModel = model.trim();
+              if (!trimmedName || !trimmedModel) {
+                setErr('Vui lòng nhập tên profile và model id.');
+                return;
+              }
+              setSubmitting(true);
+              setErr('');
+              try {
+                await client.createProfile({ name: trimmedName, provider, model: trimmedModel });
+                setName('');
+                setModel('');
+                await loadCatalog();
+              } catch (e) {
+                setErr(e instanceof Error ? e.message : 'Không thể tạo profile.');
+              } finally {
+                setSubmitting(false);
+              }
+            }}
+          >
+            {submitting ? 'Đang tạo...' : 'Tạo profile'}
+          </Button>
+          {err ? <p className="text-[var(--red-text)] sm:col-span-3">{err}</p> : null}
+        </div>
+
+        {providersErr ? <p className="text-[var(--red-text)]">{providersErr}</p> : null}
+
+        {providers.length > 0 ? (
+          <div>
+            <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
+              Harnesses trên daemon
+            </div>
+            <div className="flex flex-col gap-1">
+              {providers.map((item) => (
+                <div
+                  key={item.provider}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5"
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold">{item.provider}</span>
+                    {!item.installed ? <Badge tone="red">Chưa cài</Badge> : null}
+                    {item.installed && !item.valid_json ? <Badge tone="amber">Lỗi JSON</Badge> : null}
+                    {item.active ? <Badge tone="teal">Hoạt động</Badge> : null}
+                  </div>
+                  <span className="font-mono-code text-[var(--muted)]">
+                    v{item.cli_version || '—'} · {item.models.length} models
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </DialogFrame>
+  );
+}
+
+export function StopConfirmModal() {
+  const { modal, setModal, activeRun, client, runAction, isPending, errors, refreshActive } = useCentral();
+  if (!activeRun) return null;
+  const key = `stop:${activeRun.state.run_id}`;
+  return (
+    <DialogFrame
+      open={modal === 'stop-confirm'}
+      onOpenChange={(open) => setModal(open ? 'stop-confirm' : 'none')}
+      title="Dừng công việc hiện tại?"
+      description="Central sẽ yêu cầu huỷ các attempt đang chạy của run này."
+      widthClass="max-w-sm"
+    >
+      <div className="flex flex-col gap-3">
+        {errors[key] ? <p className="text-xs text-[var(--red-text)]">{errors[key]}</p> : null}
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => setModal('none')}>Huỷ</Button>
+          <Button
+            variant="danger"
+            disabled={isPending(key)}
+            onClick={() =>
+              void runAction(key, async () => {
+                await client.sendCommand('Stop', activeRun);
+                await refreshActive();
+                setModal('none');
+              })
+            }
+          >
+            Dừng công việc
+          </Button>
+        </div>
+      </div>
+    </DialogFrame>
+  );
+}

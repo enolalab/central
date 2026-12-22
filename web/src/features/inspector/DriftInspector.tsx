@@ -1,0 +1,292 @@
+import { useEffect, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
+import { Badge, Button, cn } from '../../components/ui';
+import {
+  autoRestartBanner,
+  buildDriftModalSpec,
+  collectDriftIssues,
+  driftDetectedWorld,
+  shortSha,
+  type DriftIssue,
+} from '../../domain/drift';
+import { useCentral } from '../../state/store';
+
+function PolicyForm() {
+  const { activeRun, client, runAction, isPending, errors, refreshActive } = useCentral();
+  const state = activeRun?.state;
+  const policy = state?.drift_policy;
+  const [autoCancel, setAutoCancel] = useState(Boolean(policy?.auto_cancel_on_stale));
+  const [maxRestarts, setMaxRestarts] = useState(String(policy?.max_auto_restarts_per_task ?? 2));
+  const [savedMsg, setSavedMsg] = useState('');
+  const [localErr, setLocalErr] = useState('');
+  const key = `policy:${state?.run_id ?? 'none'}`;
+
+  if (!state) return null;
+
+  return (
+    <div className="flex flex-col gap-2.5 border-t border-[var(--line)] pt-3">
+      <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--muted)]">
+        Chính sách Drift cho run này
+      </div>
+      <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
+        <input
+          type="checkbox"
+          checked={autoCancel}
+          onChange={(e) => {
+            setAutoCancel(e.target.checked);
+            setSavedMsg('');
+          }}
+        />
+        <span>Tự dừng &amp; chạy lại khi phát hiện xung đột trực tiếp</span>
+      </label>
+      <label className="flex flex-col gap-1 text-xs">
+        <span className="text-[var(--muted)]">Số lần tự chạy lại tối đa (0–10)</span>
+        <input
+          type="number"
+          min={0}
+          max={10}
+          step={1}
+          value={maxRestarts}
+          onChange={(e) => {
+            setMaxRestarts(e.target.value);
+            setSavedMsg('');
+            setLocalErr('');
+          }}
+          className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+        />
+      </label>
+      <Button
+        size="sm"
+        disabled={isPending(key)}
+        onClick={() => {
+          const trimmed = maxRestarts.trim();
+          const parsed = Number(trimmed);
+          if (!/^\d+$/.test(trimmed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 10) {
+            setLocalErr('max_auto_restarts_per_task phải là số nguyên từ 0 đến 10.');
+            return;
+          }
+          void runAction(key, async () => {
+            await client.setDriftPolicy(state.run_id, {
+              auto_cancel_on_stale: autoCancel,
+              max_auto_restarts_per_task: parsed,
+            });
+            await refreshActive();
+            setSavedMsg('Đã lưu chính sách Drift.');
+          });
+        }}
+      >
+        Lưu chính sách Drift
+      </Button>
+      {localErr || errors[key] ? <p className="text-xs text-[var(--red-text)]">{localErr || errors[key]}</p> : null}
+      {savedMsg ? <p className="text-xs text-[var(--teal-text)]">{savedMsg}</p> : null}
+    </div>
+  );
+}
+
+export function DriftInspector({ issue }: { issue?: DriftIssue }) {
+  const { activeRun, client, openInspector, closeInspector, muteAttempt, runAction, isPending, errors, refreshActive } =
+    useCentral();
+  const [checkSummary, setCheckSummary] = useState('');
+  const state = activeRun?.state;
+
+  useEffect(() => {
+    setCheckSummary('');
+  }, [state?.run_id]);
+
+  if (!state) {
+    return <p className="text-xs text-[var(--muted)]">Chưa có công việc nào đang mở để kiểm tra Drift.</p>;
+  }
+
+  if (!issue) {
+    const world = state.world_state;
+    const issues = collectDriftIssues(state);
+    const checkKey = `drift-check:${state.run_id}`;
+    return (
+      <div className="flex flex-col gap-3">
+        <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3 text-xs">
+          <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
+            Trạng thái mã nguồn (world_state)
+          </div>
+          {world ? (
+            <dl className="grid grid-cols-[88px_1fr] gap-y-1">
+              <dt className="text-[var(--muted)]">Revision</dt>
+              <dd className="font-mono-code">{world.revision}</dd>
+              <dt className="text-[var(--muted)]">Nguồn</dt>
+              <dd className="font-mono-code">{world.source_kind}</dd>
+              <dt className="text-[var(--muted)]">HEAD</dt>
+              <dd className="font-mono-code">{shortSha(world.head_ref)}</dd>
+              <dt className="text-[var(--muted)]">Dirty</dt>
+              <dd className="font-mono-code">{shortSha(world.dirty_fingerprint)}</dd>
+            </dl>
+          ) : (
+            <p className="text-[var(--muted)]">Chưa ghi nhận world_state cho run này.</p>
+          )}
+          <Button
+            size="sm"
+            variant="primary"
+            className="mt-3 w-full"
+            disabled={isPending(checkKey)}
+            onClick={() =>
+              void runAction(checkKey, async () => {
+                const res = await client.driftCheck(state.run_id);
+                await refreshActive();
+                setCheckSummary(
+                  `Đã kiểm tra: ${res.changes_recorded} thay đổi mới · ${res.impacted_attempts.length} lượt bị ảnh hưởng.`,
+                );
+              })
+            }
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Kiểm tra Drift ngay
+          </Button>
+          {checkSummary ? <p className="mt-2 text-xs text-[var(--teal-text)]">{checkSummary}</p> : null}
+          {errors[checkKey] ? <p className="mt-2 text-xs text-[var(--red-text)]">{errors[checkKey]}</p> : null}
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--muted)]">
+            Mục cần xử lý ({issues.length})
+          </div>
+          {!issues.length ? (
+            <p className="text-xs text-[var(--muted)]">Không có lượt chạy hay kết quả nào bị drift.</p>
+          ) : (
+            issues.map((item, idx) => (
+              <div
+                key={idx}
+                className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2.5"
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-semibold">{item.task?.objective ?? item.label}</div>
+                  <div className="text-[11px] text-[var(--muted)]">{item.label}</div>
+                </div>
+                <Button size="sm" onClick={() => openInspector({ kind: 'drift', issue: item })}>
+                  Chi tiết
+                </Button>
+              </div>
+            ))
+          )}
+        </div>
+        <PolicyForm key={state.run_id} />
+      </div>
+    );
+  }
+
+  const spec = buildDriftModalSpec(issue, state);
+  const attemptId = issue.candidate?.attempt_id ?? issue.attempt?.attempt_id ?? '';
+  const banner = autoRestartBanner(issue.task, state.drift_policy);
+  const driftedPaths = issue.candidate?.drifted_paths ?? issue.attempt?.drifted_paths ?? [];
+  const conflictPaths = issue.candidate?.conflicting_paths ?? [];
+  const actionKey = `drift-act:${attemptId || state.run_id}`;
+
+  const execute = (choice: typeof spec.primary) => {
+    if (choice.action === 'mute') {
+      if (issue.attempt) muteAttempt(issue.attempt);
+      closeInspector();
+      return;
+    }
+    void runAction(actionKey, async () => {
+      if (choice.action === 'restart') {
+        await client.restartAttempt(state.run_id, attemptId, choice.mode ?? 'handover');
+        closeInspector();
+      } else if (choice.action === 'reverify') {
+        const res = await client.reverifyStale(state.run_id, attemptId);
+        if (res.reverified) closeInspector();
+      } else if (choice.action === 'repair') {
+        await client.repairStale(state.run_id, attemptId);
+        closeInspector();
+      } else if (choice.action === 'discard') {
+        await client.discardStale(state.run_id, attemptId);
+        closeInspector();
+      } else if (choice.action === 'disable_auto_cancel') {
+        await client.setDriftPolicy(state.run_id, { auto_cancel_on_stale: false });
+        closeInspector();
+      }
+      await refreshActive();
+    });
+  };
+
+  return (
+    <div className="flex flex-col gap-3 text-xs">
+      <div>
+        <Badge tone="red">{spec.title}</Badge>
+        {issue.task?.objective ? <h3 className="mt-2 text-sm font-semibold">{issue.task.objective}</h3> : null}
+      </div>
+
+      {banner ? (
+        <div
+          className={cn(
+            'rounded-lg border px-2.5 py-1.5 font-semibold',
+            banner.blocked
+              ? 'border-[var(--red-border)] bg-[var(--red-soft)] text-[var(--red-text)]'
+              : 'border-[var(--amber)] bg-[var(--amber-soft)] text-[var(--amber-text)]',
+          )}
+        >
+          {banner.text}
+        </div>
+      ) : null}
+
+      <dl className="grid grid-cols-[100px_1fr] gap-y-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3">
+        <dt className="text-[var(--muted)]">Nguồn drift</dt>
+        <dd className="font-mono-code">{issue.candidate?.drift_source ?? issue.attempt?.drift_source ?? '—'}</dd>
+        {spec.headRef ? (
+          <>
+            <dt className="text-[var(--muted)]">HEAD mới</dt>
+            <dd className="font-mono-code text-[var(--teal-text)]">{spec.headRef}</dd>
+          </>
+        ) : null}
+        <dt className="text-[var(--muted)]">World</dt>
+        <dd className="font-mono-code">
+          {issue.candidate?.base_world_revision ?? issue.attempt?.base_world_revision ?? '—'} →{' '}
+          {issue.candidate?.detected_at_world_revision ??
+            (issue.attempt ? driftDetectedWorld(issue.attempt, state) : '—')}
+        </dd>
+        {issue.candidate ? (
+          <>
+            <dt className="text-[var(--muted)]">Probe</dt>
+            <dd className="font-mono-code">{issue.candidate.probe_status}</dd>
+          </>
+        ) : null}
+      </dl>
+
+      {driftedPaths.length > 0 ? (
+        <div>
+          <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
+            Đường dẫn bị thay đổi
+          </div>
+          <ul className="font-mono-code flex flex-col gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2.5 text-[11px]">
+            {driftedPaths.map((p) => (
+              <li key={p}>{p}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {conflictPaths.length > 0 ? (
+        <div>
+          <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--red-text)]">
+            Đường dẫn xung đột
+          </div>
+          <ul className="font-mono-code flex flex-col gap-1 rounded-lg border border-[var(--red-border)] bg-[var(--red-soft)] p-2.5 text-[11px] text-[var(--red-text)]">
+            {conflictPaths.map((p) => (
+              <li key={p}>{p}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      <div className="flex flex-col gap-2">
+        <Button
+          variant="danger"
+          disabled={isPending(actionKey) || (spec.primary.action === 'restart' && !attemptId)}
+          onClick={() => execute(spec.primary)}
+        >
+          {spec.primary.label}
+        </Button>
+        <Button variant="secondary" disabled={isPending(actionKey)} onClick={() => execute(spec.secondary)}>
+          {spec.secondary.label}
+        </Button>
+      </div>
+      {errors[actionKey] ? <p className="text-xs text-[var(--red-text)]">{errors[actionKey]}</p> : null}
+      <PolicyForm key={state.run_id} />
+    </div>
+  );
+}
