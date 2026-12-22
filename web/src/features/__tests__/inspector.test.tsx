@@ -749,6 +749,36 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     const { calls } = setupSeededFetch({
       runs: [run],
       onRequest: ({ url, method }) => {
+        if (url === '/app/provider-settings' && method === 'GET') {
+          return jsonResponse({
+            items: [
+              {
+                provider: 'codex',
+                active: true,
+                configured: true,
+                valid_json: true,
+                installed: true,
+                cli_version: '0.167.1',
+                supported_versions: ['0.167.1'],
+                models: ['gpt-5'],
+                enable_catalog_models: true,
+                revision: 'rev-1',
+              },
+              {
+                provider: 'agy',
+                active: false,
+                configured: true,
+                valid_json: true,
+                installed: true,
+                cli_version: '1.6.2',
+                supported_versions: ['1.6.2'],
+                models: ['gemini-4-neon'],
+                enable_catalog_models: true,
+                revision: 'rev-2',
+              },
+            ],
+          });
+        }
         if (url === '/app/models' && method === 'GET') {
           return jsonResponse({
             items: [
@@ -794,10 +824,15 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     const agyOption = within(providerSelect).getByRole('option', { name: 'agy' }) as HTMLOptionElement;
     expect(agyOption.value).toBe('agy');
 
+    const modelInput = within(dialog).getByPlaceholderText('model id') as HTMLInputElement;
+    await userEvent.type(modelInput, 'gpt-5');
+    expect(modelInput.value).toBe('gpt-5');
+
     await userEvent.selectOptions(providerSelect, 'agy');
 
-    const modelInput = within(dialog).getByPlaceholderText('model id') as HTMLInputElement;
+    expect(modelInput.value).toBe('');
     expect(modelInput.getAttribute('list')).toBe('central-model-suggestions');
+    await waitFor(() => expect(within(dialog).getByText('Chưa kích hoạt')).toBeInTheDocument());
 
     const datalist = dialog.querySelector('datalist#central-model-suggestions');
     expect(datalist).not.toBeNull();

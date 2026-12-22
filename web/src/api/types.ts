@@ -226,7 +226,7 @@ export interface ModelCatalogItem {
   provider: string;
   models: string[];
   discovered?: string[];
-  reasoning_efforts?: Record<string, { values?: string[]; default?: string }>;
+  reasoning_efforts?: Record<string, { values?: string[]; default?: string | null }>;
 }
 
 export interface ProviderSettingItem {

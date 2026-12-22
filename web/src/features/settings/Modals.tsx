@@ -274,6 +274,7 @@ export function AgentSettingsModal() {
             value={provider}
             onChange={(e) => {
               setProvider(e.target.value);
+              setModel('');
               setErr('');
             }}
             className="rounded-md border border-[var(--line-strong)] bg-[var(--surface)] px-2.5 py-1.5"
@@ -321,6 +322,9 @@ export function AgentSettingsModal() {
                     <span className="font-semibold">{item.provider}</span>
                     {!item.installed ? <Badge tone="red">Chưa cài</Badge> : null}
                     {item.installed && !item.valid_json ? <Badge tone="amber">Lỗi JSON</Badge> : null}
+                    {item.installed && item.valid_json && !item.active ? (
+                      <Badge tone="amber">Chưa kích hoạt</Badge>
+                    ) : null}
                     {item.active ? <Badge tone="teal">Hoạt động</Badge> : null}
                   </div>
                   <span className="font-mono-code text-[var(--muted)]">
