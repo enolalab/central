@@ -169,7 +169,7 @@ export function AddRepoModal() {
 }
 
 export function AgentSettingsModal() {
-  const { modal, setModal, profiles, client, loadCatalog, connected } = useCentral();
+  const { modal, setModal, profiles, models, client, loadCatalog, connected } = useCentral();
   const [providers, setProviders] = useState<ProviderSettingItem[]>([]);
   const [providersErr, setProvidersErr] = useState('');
   const [name, setName] = useState('');
@@ -177,6 +177,14 @@ export function AgentSettingsModal() {
   const [model, setModel] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [err, setErr] = useState('');
+
+  const suggestedModels = Array.from(
+    new Set(
+      models
+        .filter((item) => item.provider === provider)
+        .flatMap((item) => [...item.models, ...(item.discovered ?? [])]),
+    ),
+  ).sort();
 
   useEffect(() => {
     if (modal !== 'agent-settings' || !connected) return;
@@ -273,9 +281,11 @@ export function AgentSettingsModal() {
             <option value="codex">codex</option>
             <option value="muse">muse</option>
             <option value="opencode">opencode</option>
+            <option value="agy">agy</option>
           </select>
           <input
             value={model}
+            list="central-model-suggestions"
             onChange={(e) => {
               setModel(e.target.value);
               setErr('');
@@ -283,6 +293,11 @@ export function AgentSettingsModal() {
             placeholder="model id"
             className="font-mono-code rounded-md border border-[var(--line-strong)] bg-[var(--surface)] px-2.5 py-1.5"
           />
+          <datalist id="central-model-suggestions">
+            {suggestedModels.map((m) => (
+              <option key={m} value={m} />
+            ))}
+          </datalist>
           <Button type="submit" size="sm" variant="primary" disabled={submitting} className="sm:col-span-3">
             {submitting ? 'Đang tạo...' : 'Tạo profile'}
           </Button>

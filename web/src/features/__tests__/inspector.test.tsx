@@ -744,6 +744,86 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     });
   });
 
+  it('AgentSettingsModal lists agy provider, populates datalist suggestions from /app/models, and submits provider agy', async () => {
+    const run = makeSnapshot('run-agy', '/repos/agy');
+    const { calls } = setupSeededFetch({
+      runs: [run],
+      onRequest: ({ url, method }) => {
+        if (url === '/app/models' && method === 'GET') {
+          return jsonResponse({
+            items: [
+              {
+                provider: 'codex',
+                models: ['gpt-5'],
+                discovered: ['gpt-5-mini'],
+              },
+              {
+                provider: 'agy',
+                models: ['gemini-4-neon', 'gemini-4-hydrogen'],
+                discovered: ['gemini-4-hydrogen', 'gemini-pro-orchestrator-neon'],
+              },
+            ],
+          });
+        }
+        if (url === '/v1/profiles' && method === 'POST') {
+          return jsonResponse({
+            profile_id: 'prof-agy',
+            name: 'Agy Neon',
+            provider: 'agy',
+            model: 'gemini-4-neon',
+            effort: 'medium',
+          });
+        }
+        return undefined;
+      },
+    });
+
+    render(
+      <CentralProvider>
+        <HarnessControls />
+        <AgentSettingsModal />
+      </CentralProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('active-run-id')).toHaveTextContent('run-agy'));
+    await userEvent.click(screen.getByRole('button', { name: 'Open Agent Modal' }));
+
+    const dialog = await screen.findByRole('dialog');
+    const providerSelect = dialog.querySelector('select') as HTMLSelectElement;
+    expect(providerSelect).not.toBeNull();
+    const agyOption = within(providerSelect).getByRole('option', { name: 'agy' }) as HTMLOptionElement;
+    expect(agyOption.value).toBe('agy');
+
+    await userEvent.selectOptions(providerSelect, 'agy');
+
+    const modelInput = within(dialog).getByPlaceholderText('model id') as HTMLInputElement;
+    expect(modelInput.getAttribute('list')).toBe('central-model-suggestions');
+
+    const datalist = dialog.querySelector('datalist#central-model-suggestions');
+    expect(datalist).not.toBeNull();
+    await waitFor(() => {
+      const optionValues = Array.from(datalist!.querySelectorAll('option')).map((opt) => opt.getAttribute('value'));
+      expect(optionValues).toEqual([
+        'gemini-4-hydrogen',
+        'gemini-4-neon',
+        'gemini-pro-orchestrator-neon',
+      ]);
+    });
+
+    await userEvent.type(within(dialog).getByPlaceholderText('Tên profile'), 'Agy Neon');
+    await userEvent.type(modelInput, 'gemini-4-neon');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Tạo profile' }));
+
+    await waitFor(() => {
+      const postCall = calls.find((c) => c.url === '/v1/profiles' && c.method === 'POST');
+      expect(postCall?.body).toEqual({
+        name: 'Agy Neon',
+        provider: 'agy',
+        model: 'gemini-4-neon',
+      });
+    });
+  });
+
   it('WorkerInspector scopes artifacts to attempt/task, formats empty logs, and supports Leader review', async () => {
     const run = makeSnapshot('run-w', '/repos/w', {
       tasks: [

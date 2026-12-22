@@ -230,7 +230,7 @@ export interface ModelCatalogItem {
 }
 
 export interface ProviderSettingItem {
-  provider: 'codex' | 'muse' | 'opencode';
+  provider: 'codex' | 'muse' | 'opencode' | 'agy';
   active: boolean;
   configured: boolean;
   valid_json: boolean;

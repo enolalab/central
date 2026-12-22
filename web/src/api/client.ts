@@ -122,7 +122,7 @@ export function createApiClient(getToken: () => string, fetchImpl: typeof fetch 
     listModels: () => request<{ items: ModelCatalogItem[] }>('/app/models'),
     listProviderSettings: () => request<{ items: ProviderSettingItem[] }>('/app/provider-settings'),
     saveProviderSetting: (body: {
-      provider: 'codex' | 'muse' | 'opencode';
+      provider: 'codex' | 'muse' | 'opencode' | 'agy';
       cli_version: string;
       models: string[];
       enable_catalog_models?: boolean;

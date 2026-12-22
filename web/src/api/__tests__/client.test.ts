@@ -151,6 +151,39 @@ describe('createApiClient', () => {
       'POST /v1/runs/run-1/inbox/answer',
     ]);
   });
+
+  it('saveProviderSetting accepts provider agy and POSTs to /app/provider-settings', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: 'ok', restart_required: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const client = createApiClient(() => 'tok', fetchMock);
+
+    const res = await client.saveProviderSetting({
+      provider: 'agy',
+      cli_version: '1.6.2',
+      models: ['gemini-4-neon', 'gemini-4-hydrogen'],
+      enable_catalog_models: true,
+      revision: 'rev-agy',
+    });
+
+    expect(res).toEqual({ status: 'ok', restart_required: false });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/app/provider-settings',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          provider: 'agy',
+          cli_version: '1.6.2',
+          models: ['gemini-4-neon', 'gemini-4-hydrogen'],
+          enable_catalog_models: true,
+          revision: 'rev-agy',
+        }),
+      }),
+    );
+  });
 });
 
 describe('streamLeaderPreview', () => {
