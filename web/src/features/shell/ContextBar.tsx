@@ -38,7 +38,7 @@ export function ContextBar() {
   const access = repo?.leaderAccess;
   const driftCount = collectDriftIssues(activeRun?.state).length;
   const world = activeRun?.state.world_state;
-  const tokens = activeRun?.state.usage?.total_tokens ?? activeRun?.state.usage?.observed_tokens ?? 0;
+  const tokens = activeRun?.state.usage?.total_tokens || activeRun?.state.usage?.observed_tokens || 0;
 
   return (
     <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface)] px-4">
@@ -104,7 +104,12 @@ export function ContextBar() {
         ) : null}
 
         {activeRun && activeRun.state.control === 'Running' ? (
-          <Button size="sm" variant="secondary" onClick={() => setModal('stop-confirm')}>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={isPending(`control:${activeRun.state.run_id}`)}
+            onClick={() => setModal('stop-confirm')}
+          >
             <Square className="h-3 w-3" /> Dừng
           </Button>
         ) : null}

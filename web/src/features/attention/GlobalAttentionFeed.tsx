@@ -1,8 +1,14 @@
 import { ArrowRight } from 'lucide-react';
-import { Badge, Button, EmptyState } from '../../components/ui';
-import { collectGlobalAttention } from '../../domain/attention';
+import { Badge, Button, EmptyState, type BadgeTone } from '../../components/ui';
+import { collectGlobalAttention, type AttentionKind } from '../../domain/attention';
 import { repoName } from '../../domain/preferences';
 import { useCentral } from '../../state/store';
+
+function toneForKind(kind: AttentionKind): BadgeTone {
+  if (kind === 'drift_blocked' || kind === 'live_stale' || kind === 'stale_candidate') return 'red';
+  if (kind === 'inbox' || kind === 'plan' || kind === 'paused') return 'amber';
+  return 'indigo';
+}
 
 export function GlobalAttentionFeed() {
   const { snapshots, mutedDriftKeys, openAttention } = useCentral();
@@ -22,8 +28,7 @@ export function GlobalAttentionFeed() {
   return (
     <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto p-5">
       {items.map((item) => {
-        const tone =
-          item.tier <= 2 ? 'amber' : item.tier === 3 || item.tier === 4 || item.kind === 'stale_candidate' ? 'red' : 'indigo';
+        const tone = toneForKind(item.kind);
         return (
           <div
             key={item.id}

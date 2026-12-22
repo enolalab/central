@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Bell, FolderGit2, GitBranch, Moon, Settings } from 'lucide-react';
 import { DialogFrame } from '../../components/ui';
 import { collectGlobalAttention } from '../../domain/attention';
@@ -19,7 +19,12 @@ export function CommandPalette() {
   } = useCentral();
   const [query, setQuery] = useState('');
 
+  useEffect(() => {
+    if (modal !== 'palette') setQuery('');
+  }, [modal]);
+
   const entries = useMemo(() => {
+    if (modal !== 'palette') return [];
     const list: Array<{ id: string; label: string; group: string; run: () => void; icon: typeof Bell }> = [];
     for (const item of collectGlobalAttention(Object.values(snapshots), mutedDriftKeys)) {
       list.push({
@@ -64,7 +69,13 @@ export function CommandPalette() {
     );
     const q = query.trim().toLowerCase();
     return q ? list.filter((e) => e.label.toLowerCase().includes(q) || e.group.toLowerCase().includes(q)) : list;
-  }, [mutedDriftKeys, openAttention, openInspector, query, repos, selectRepo, setModal, snapshots, toggleTheme]);
+  }, [modal, mutedDriftKeys, openAttention, openInspector, query, repos, selectRepo, setModal, snapshots, toggleTheme]);
+
+  const executeEntry = (entry: { id: string; run: () => void }) => {
+    entry.run();
+    setQuery('');
+    if (entry.id !== 'cmd:agent') setModal('none');
+  };
 
   return (
     <DialogFrame
@@ -80,7 +91,13 @@ export function CommandPalette() {
         autoFocus
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder="Tìm repo, run, lệnh..."
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && entries.length > 0) {
+            e.preventDefault();
+            executeEntry(entries[0]);
+          }
+        }}
+        placeholder="Tìm repo, cảnh báo, lệnh..."
         className="mb-3 w-full rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--ink)]"
       />
       <div className="flex max-h-72 flex-col gap-1 overflow-y-auto">
@@ -93,11 +110,7 @@ export function CommandPalette() {
               <button
                 key={entry.id}
                 type="button"
-                onClick={() => {
-                  entry.run();
-                  setQuery('');
-                  if (entry.id !== 'cmd:agent') setModal('none');
-                }}
+                onClick={() => executeEntry(entry)}
                 className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-[var(--elevated)] cursor-pointer"
               >
                 <Icon className="h-3.5 w-3.5 text-[var(--muted)]" />

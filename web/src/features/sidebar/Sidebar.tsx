@@ -143,7 +143,12 @@ export function Sidebar() {
                   <button
                     type="button"
                     onClick={() => startNewDraft(repo.repository)}
-                    className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--indigo-text)] hover:bg-[var(--elevated)] cursor-pointer"
+                    className={cn(
+                      'flex items-center gap-1 rounded-md px-2 py-1 text-[11px] cursor-pointer',
+                      repo.newDraft
+                        ? 'bg-[var(--elevated)] font-semibold text-[var(--ink)]'
+                        : 'font-medium text-[var(--indigo-text)] hover:bg-[var(--elevated)]',
+                    )}
                   >
                     <Plus className="h-3 w-3" /> Việc mới
                   </button>
