@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { FileCheck2, Send, Sparkles } from 'lucide-react';
 import { Badge, Button, EmptyState, cn } from '../../components/ui';
 import { ACTIVE_ATTEMPT_STATUSES } from '../../domain/drift';
@@ -29,6 +29,11 @@ export function LeaderChat() {
   const [reviseOpen, setReviseOpen] = useState(false);
   const [reviseNote, setReviseNote] = useState('');
 
+  useEffect(() => {
+    setReviseOpen(false);
+    setReviseNote('');
+  }, [activeRun?.state.run_id]);
+
   const repoPref = selectedRepo ? prefs.repos[selectedRepo] : undefined;
   const draft = repoPref?.draft ?? '';
   const mode = repoPref?.mode ?? 'plan';
@@ -38,13 +43,19 @@ export function LeaderChat() {
     activeRun?.state.control === 'Running' && latestTurn?.status && ACTIVE_ATTEMPT_STATUSES.has(latestTurn.status),
   );
   const planning = Boolean(
-    latestTurn && (latestTurn.intent === 'plan' || latestTurn.intent === 'revise') && !activeRun?.state.pending_plan,
+    latestTurn &&
+      (latestTurn.intent === 'plan' || latestTurn.intent === 'revise') &&
+      !activeRun?.state.pending_plan &&
+      !latestTurn.proposal,
   );
   const inRun = Boolean(activeRun?.state.active_plan || activeRun?.state.pending_plan || turns.length > 0);
   const actionKey = `chat:${selectedRepo || 'none'}`;
   const pendingPlanHash = activeRun?.state.pending_plan ?? null;
+  const approveKey = pendingPlanHash ? `approve:${pendingPlanHash}` : null;
+  const approveError = approveKey ? errors[approveKey] : undefined;
 
   const submit = async (intent: 'discuss' | 'plan' | 'revise', bodyText: string, assume = false) => {
+    if (waitingLeader || isPending(actionKey)) return;
     if (!token) {
       setModal('connect');
       return;
@@ -140,7 +151,7 @@ export function LeaderChat() {
                 <Button
                   size="sm"
                   variant="primary"
-                  disabled={isPending(`approve:${pendingPlanHash}`)}
+                  disabled={waitingLeader || isPending(`approve:${pendingPlanHash}`)}
                   onClick={() =>
                     void runAction(`approve:${pendingPlanHash}`, async () => {
                       await client.sendCommand({ ApprovePlan: { plan_hash: pendingPlanHash } }, activeRun);
@@ -169,6 +180,11 @@ export function LeaderChat() {
                 >
                   Gửi góp ý
                 </Button>
+              </div>
+            ) : null}
+            {approveError ? (
+              <div className="mt-2.5 rounded-lg border border-[var(--red-border)] bg-[var(--red-soft)] px-3 py-1.5 text-xs text-[var(--red-text)]">
+                {approveError}
               </div>
             ) : null}
           </div>

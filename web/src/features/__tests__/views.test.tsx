@@ -129,6 +129,15 @@ function AddRepoButton({ repo }: { repo: string }) {
   );
 }
 
+function SelectRunButton({ repo, runId }: { repo: string; runId: string }) {
+  const { selectRun } = useCentral();
+  return (
+    <button type="button" data-testid={`select-${runId}`} onClick={() => selectRun(repo, runId)}>
+      Select {runId}
+    </button>
+  );
+}
+
 function StateProbe() {
   const { activeTab, inspector } = useCentral();
   return (
@@ -389,5 +398,192 @@ describe('Center phase views', () => {
     shouldFailDiff = true;
     await userEvent.click(compareBtn);
     expect(await screen.findByText(/Không thể đối chiếu bản kế hoạch/i)).toBeInTheDocument();
+  });
+
+  it('surfaces ApprovePlan errors visibly and disables approval while waitingLeader', async () => {
+    const snap = makeSnapshot({
+      pending_plan: 'plan-hash-1234567890ab',
+      plans: [makePlan('plan-hash-1234567890ab', 'Kế hoạch chờ duyệt')],
+      leader_discussion: [
+        {
+          attempt_id: 'lead-1',
+          intent: 'plan',
+          user: 'Hãy lập kế hoạch',
+          reply: 'Kế hoạch đề xuất',
+          proposal: 'plan-hash-1234567890ab',
+          error: null,
+          status: 'Completed',
+        },
+      ],
+    });
+
+    const waitingSnap = makeSnapshot({
+      run_id: 'run-wait',
+      pending_plan: 'plan-hash-wait',
+      plans: [makePlan('plan-hash-wait', 'Kế hoạch đang chờ leader')],
+      leader_discussion: [
+        {
+          attempt_id: 'lead-wait',
+          intent: 'revise',
+          user: 'Sửa kế hoạch',
+          reply: null,
+          proposal: null,
+          error: null,
+          status: 'Running',
+        },
+      ],
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/meta') return jsonResponse({ api: 'v1', version: '1', instance_epoch: 'ep-1' });
+      if (url === '/v1/profiles') return jsonResponse({ items: [] });
+      if (url === '/app/models') return jsonResponse({ items: [] });
+      if (url.startsWith('/v1/runs?')) {
+        return jsonResponse({ items: [{ run_id: 'run-1' }, { run_id: 'run-wait' }], next_cursor: null });
+      }
+      if (url === '/v1/runs/run-1') return jsonResponse(snap);
+      if (url === '/v1/runs/run-wait') return jsonResponse(waitingSnap);
+      if (url.includes('/chat')) return jsonResponse({ items: [] });
+      if (url.includes('/leader-workspace-access')) return jsonResponse({ readable: true });
+      if (url.includes('/artifacts')) return jsonResponse({ items: [] });
+      if (url.startsWith('/v1/commands')) {
+        return jsonResponse({ error: { code: 'conflict', message: 'Kế hoạch đã thay đổi, không thể duyệt.' } }, 409);
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    sessionStorage.setItem('central.session.token.v1', 'tok-123');
+
+    render(
+      <CentralProvider>
+        <SelectRunButton repo="/repo/central" runId="run-1" />
+        <SelectRunButton repo="/repo/central" runId="run-wait" />
+        <LeaderChat />
+        <StateProbe />
+      </CentralProvider>,
+    );
+
+    await userEvent.click(screen.getByTestId('select-run-1'));
+    const approveBtn = await screen.findByRole('button', { name: /Duyệt và chạy/i });
+    expect(approveBtn).toBeEnabled();
+
+    await userEvent.click(approveBtn);
+    expect(await screen.findByText(/Kế hoạch đã thay đổi, không thể duyệt/i)).toBeInTheDocument();
+    expect(screen.getByTestId('active-tab')).toHaveTextContent('leader');
+
+    await userEvent.click(screen.getByTestId('select-run-wait'));
+    expect(await screen.findByText('Sửa kế hoạch')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Duyệt và chạy/i })).toBeDisabled();
+  });
+
+  it('keeps planning false when latestTurn.proposal is set and pending_plan is null', async () => {
+    const snap = makeSnapshot({
+      active_plan: 'plan-hash-approved',
+      pending_plan: null,
+      plans: [makePlan('plan-hash-approved', 'Kế hoạch đã duyệt', 'Approved')],
+      leader_discussion: [
+        {
+          attempt_id: 'lead-1',
+          intent: 'plan',
+          user: 'Lập kế hoạch',
+          reply: 'Đã tạo kế hoạch',
+          proposal: 'plan-hash-approved',
+          error: null,
+          status: 'Completed',
+        },
+      ],
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/meta') return jsonResponse({ api: 'v1', version: '1', instance_epoch: 'ep-1' });
+      if (url === '/v1/profiles') return jsonResponse({ items: [] });
+      if (url === '/app/models') return jsonResponse({ items: [] });
+      if (url.startsWith('/v1/runs?')) return jsonResponse({ items: [{ run_id: 'run-1' }], next_cursor: null });
+      if (url === '/v1/runs/run-1') return jsonResponse(snap);
+      if (url.includes('/chat')) return jsonResponse({ items: [] });
+      if (url.includes('/leader-workspace-access')) return jsonResponse({ readable: true });
+      if (url.includes('/artifacts')) return jsonResponse({ items: [] });
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    sessionStorage.setItem('central.session.token.v1', 'tok-123');
+
+    render(
+      <CentralProvider>
+        <LeaderChat />
+        <PlanView />
+      </CentralProvider>,
+    );
+
+    expect(await screen.findByText('Đã tạo kế hoạch')).toBeInTheDocument();
+    expect(screen.queryByText('Đang lập kế hoạch')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Lập ngay với giả định/i })).not.toBeInTheDocument();
+    expect(screen.getByText('Đã duyệt')).toBeInTheDocument();
+  });
+
+  it('ignores stale in-flight diffPlans and resets diffLoading when switching runs', async () => {
+    const p1 = { ...makePlan('hash-ccc-11111111', 'Bản 1', 'Superseded'), proposed_at: 10 };
+    const p2 = { ...makePlan('hash-aaa-22222222', 'Bản 2', 'Superseded'), proposed_at: 20 };
+    const p3 = { ...makePlan('hash-bbb-33333333', 'Bản 3', 'Proposed'), proposed_at: 30 };
+    const p4 = { ...makePlan('hash-ddd-44444444', 'Run 2 Bản 1', 'Superseded'), proposed_at: 40 };
+    const p5 = { ...makePlan('hash-eee-55555555', 'Run 2 Bản 2', 'Proposed'), proposed_at: 50 };
+
+    // Deliberately order plans non-chronologically so only sorting by proposed_at selects p2 before p3
+    const snap1 = makeSnapshot({ run_id: 'run-1', pending_plan: p3.hash, plans: [p2, p3, p1] });
+    const snap2 = makeSnapshot({ run_id: 'run-2', pending_plan: p5.hash, plans: [p4, p5] });
+
+    let resolveDiff!: (res: Response) => void;
+    const diffUrls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/meta') return jsonResponse({ api: 'v1', version: '1', instance_epoch: 'ep-1' });
+      if (url === '/v1/profiles') return jsonResponse({ items: [] });
+      if (url === '/app/models') return jsonResponse({ items: [] });
+      if (url.startsWith('/v1/runs?')) {
+        return jsonResponse({ items: [{ run_id: 'run-1' }, { run_id: 'run-2' }], next_cursor: null });
+      }
+      if (url === '/v1/runs/run-1') return jsonResponse(snap1);
+      if (url === '/v1/runs/run-2') return jsonResponse(snap2);
+      if (url.includes('/chat')) return jsonResponse({ items: [] });
+      if (url.includes('/leader-workspace-access')) return jsonResponse({ readable: true });
+      if (url.includes('/artifacts')) return jsonResponse({ items: [] });
+      if (url.includes('/plans/diff')) {
+        diffUrls.push(url);
+        return new Promise<Response>((resolve) => {
+          resolveDiff = resolve;
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    sessionStorage.setItem('central.session.token.v1', 'tok-123');
+
+    render(
+      <CentralProvider>
+        <SelectRunButton repo="/repo/central" runId="run-1" />
+        <SelectRunButton repo="/repo/central" runId="run-2" />
+        <PlanView />
+      </CentralProvider>,
+    );
+
+    await userEvent.click(screen.getByTestId('select-run-1'));
+    expect(await screen.findByText('Bản 3')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: /So sánh với bản trước/i }));
+    expect(diffUrls[0]).toContain(`from=${p2.hash}&to=${p3.hash}`);
+    expect(screen.getByRole('button', { name: /Đang so sánh/i })).toBeDisabled();
+
+    await userEvent.click(screen.getByTestId('select-run-2'));
+    expect(await screen.findByText('Run 2 Bản 2')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /So sánh với bản trước/i })).toBeEnabled();
+
+    resolveDiff(jsonResponse({ stale_diff_result: true }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /So sánh với bản trước/i })).toBeEnabled();
+    });
+    expect(screen.queryByText(/stale_diff_result/)).not.toBeInTheDocument();
   });
 });
