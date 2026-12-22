@@ -140,57 +140,161 @@ export function CentralProvider({ children }: { children: ReactNode }) {
   const [pendingMap, setPendingMap] = useState<Record<string, number>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = prefs.theme;
-    savePreferences(prefs);
-  }, [prefs]);
-
   const activeRunId = selectedRepo && repos[selectedRepo] && !repos[selectedRepo].newDraft
     ? repos[selectedRepo].activeRunId
     : '';
   const activeRun = activeRunId ? snapshots[activeRunId] ?? null : null;
 
-  const upsertSnapshot = useCallback((incoming: RunSnapshot) => {
+  const activeRunIdRef = useRef(activeRunId);
+  activeRunIdRef.current = activeRunId;
+  const inspectorRef = useRef(inspector);
+  inspectorRef.current = inspector;
+  const reposRef = useRef(repos);
+  reposRef.current = repos;
+  const instanceEpochRef = useRef('');
+  const activeReqGenRef = useRef(0);
+  const connectGenRef = useRef(0);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = prefs.theme;
+    savePreferences(prefs);
+  }, [prefs]);
+
+  const resetEpochState = useCallback((nextEpoch: string): boolean => {
+    if (!nextEpoch) return false;
+    const currentEpoch = instanceEpochRef.current;
+    if (!currentEpoch) {
+      instanceEpochRef.current = nextEpoch;
+      return false;
+    }
+    if (currentEpoch === nextEpoch) return false;
+    instanceEpochRef.current = nextEpoch;
+    activeReqGenRef.current += 1;
+    activeRunIdRef.current = '';
+    inspectorRef.current = { kind: 'none' };
+    setMutedDriftKeys(new Set());
+    setChat([]);
+    setLogs([]);
+    setArtifacts([]);
+    setPreviewReply('');
+    setErrors({});
+    setInspector({ kind: 'none' });
     setSnapshots((prev) => {
-      if (!shouldAcceptSnapshot(prev[incoming.state.run_id], incoming)) return prev;
-      return { ...prev, [incoming.state.run_id]: incoming };
+      const next: Record<string, RunSnapshot> = {};
+      let changed = false;
+      for (const [id, s] of Object.entries(prev)) {
+        if (s.instance_epoch === nextEpoch) {
+          next[id] = s;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
     });
-    const repoPath = incoming.state.repository;
-    if (!repoPath) return;
+    setRepos({});
+    return true;
+  }, []);
+
+  const upsertSnapshots = useCallback((list: RunSnapshot[], options?: { pruneMissing?: boolean }) => {
+    const pruneMissing = Boolean(options?.pruneMissing);
+    if (!list.length && !pruneMissing) return;
+    const validIds = pruneMissing ? new Set(list.map((s) => s.state.run_id)) : null;
+
+    setSnapshots((prev) => {
+      let next: Record<string, RunSnapshot> | null = null;
+      if (validIds) {
+        for (const id of Object.keys(prev)) {
+          if (!validIds.has(id)) {
+            if (!next) next = { ...prev };
+            delete next[id];
+          }
+        }
+      }
+      for (const incoming of list) {
+        const id = incoming.state.run_id;
+        const current = (next ?? prev)[id];
+        if (!shouldAcceptSnapshot(current, incoming)) continue;
+        if (!next) next = { ...prev };
+        next[id] = incoming;
+      }
+      return next ?? prev;
+    });
+
     setRepos((prev) => {
-      const existing = prev[repoPath] ?? {
-        repository: repoPath,
-        runIds: [],
-        activeRunId: incoming.state.run_id,
-        newDraft: false,
-        leaderAccess: null,
-      };
-      const runIds = existing.runIds.includes(incoming.state.run_id)
-        ? existing.runIds
-        : [...existing.runIds, incoming.state.run_id];
-      return {
-        ...prev,
-        [repoPath]: {
+      let next: Record<string, RepoRuntime> | null = null;
+      if (validIds) {
+        for (const [repoPath, existing] of Object.entries(prev)) {
+          const filteredIds = existing.runIds.filter((id) => validIds.has(id));
+          if (filteredIds.length === existing.runIds.length) continue;
+          if (!next) next = { ...prev };
+          if (filteredIds.length === 0 && !existing.newDraft) {
+            delete next[repoPath];
+          } else {
+            const nextActive = filteredIds.includes(existing.activeRunId)
+              ? existing.activeRunId
+              : (filteredIds.at(-1) ?? '');
+            next[repoPath] = {
+              ...existing,
+              runIds: filteredIds,
+              activeRunId: nextActive,
+            };
+          }
+        }
+      }
+
+      for (const incoming of list) {
+        const repoPath = incoming.state.repository;
+        if (!repoPath) continue;
+        const runId = incoming.state.run_id;
+        const existing = (next ?? prev)[repoPath];
+        if (!existing) {
+          if (!next) next = { ...prev };
+          next[repoPath] = {
+            repository: repoPath,
+            runIds: [runId],
+            activeRunId: runId,
+            newDraft: false,
+            leaderAccess: null,
+          };
+          continue;
+        }
+        const hasRun = existing.runIds.includes(runId);
+        const nextActive = existing.activeRunId || runId;
+        if (hasRun && nextActive === existing.activeRunId) continue;
+        if (!next) next = { ...prev };
+        next[repoPath] = {
           ...existing,
-          runIds,
-          activeRunId: existing.activeRunId || incoming.state.run_id,
-        },
-      };
+          runIds: hasRun ? existing.runIds : [...existing.runIds, runId],
+          activeRunId: nextActive,
+        };
+      }
+
+      return next ?? prev;
     });
   }, []);
 
+  const upsertSnapshot = useCallback(
+    (incoming: RunSnapshot) => {
+      upsertSnapshots([incoming]);
+    },
+    [upsertSnapshots],
+  );
+
   const loadCatalog = useCallback(async () => {
     if (!tokenRef.current) return;
+    const gen = connectGenRef.current;
     const [p, m] = await Promise.all([
-      client.listProfiles().catch(() => ({ items: [] })),
-      client.listModels().catch(() => ({ items: [] })),
+      client.listProfiles().catch(() => null),
+      client.listModels().catch(() => null),
     ]);
-    setProfiles(p.items);
-    setModels(m.items);
+    if (gen !== connectGenRef.current || !tokenRef.current) return;
+    if (p) setProfiles(p.items);
+    if (m) setModels(m.items);
   }, [client]);
 
   const refreshAllRuns = useCallback(async () => {
     if (!tokenRef.current) return;
+    const gen = connectGenRef.current;
     let cursor: string | null = null;
     const discovered: RunSnapshot[] = [];
     do {
@@ -199,62 +303,118 @@ export function CentralProvider({ children }: { children: ReactNode }) {
       discovered.push(...snaps);
       cursor = page.next_cursor;
     } while (cursor);
-    for (const snap of discovered) {
-      upsertSnapshot(snap);
+    if (gen !== connectGenRef.current || !tokenRef.current) return;
+    const discoveredEpoch = discovered.find((s) => s.instance_epoch)?.instance_epoch ?? '';
+    const epochChanged = resetEpochState(discoveredEpoch);
+    upsertSnapshots(discovered, { pruneMissing: true });
+    if (epochChanged) {
+      setSelectedRepo(discovered[0]?.state.repository || '');
+    } else {
+      const discoveredRepos = new Set(discovered.map((s) => s.state.repository).filter(Boolean));
+      setSelectedRepo((prev) => {
+        if (prev && discoveredRepos.has(prev)) return prev;
+        if (prev && reposRef.current[prev]?.newDraft && reposRef.current[prev]?.runIds.length === 0) return prev;
+        return discovered[0]?.state.repository || '';
+      });
     }
-    setSelectedRepo((prev) => prev || discovered[0]?.state.repository || '');
-  }, [client, upsertSnapshot]);
+  }, [client, resetEpochState, upsertSnapshots]);
 
   const refreshActive = useCallback(async () => {
-    if (!tokenRef.current || !activeRunId) return;
-    const [snap, chatRes, accessRes, artRes] = await Promise.all([
-      client.getRun(activeRunId),
-      client.getChat(activeRunId, 100).catch(() => ({ items: [] })),
-      client.getLeaderAccess(activeRunId).catch(() => null),
-      client.getArtifacts(activeRunId).catch(() => ({ items: [] })),
+    const runId = activeRunIdRef.current;
+    if (!tokenRef.current || !runId) return;
+    const reqGen = ++activeReqGenRef.current;
+    const logAttemptId = inspectorRef.current.kind === 'worker' ? inspectorRef.current.attemptId : '';
+    const [snap, chatRes, accessRes, artRes, logRes] = await Promise.all([
+      client.getRun(runId),
+      client.getChat(runId, 100).catch(() => null),
+      client.getLeaderAccess(runId).catch(() => null),
+      client.getArtifacts(runId).catch(() => null),
+      logAttemptId ? client.getLogs(runId, logAttemptId, 50).catch(() => null) : Promise.resolve(null),
     ]);
+    const isFresh = () =>
+      reqGen === activeReqGenRef.current && runId === activeRunIdRef.current && Boolean(tokenRef.current);
+    if (!isFresh()) return;
+    if (resetEpochState(snap.instance_epoch)) {
+      upsertSnapshot(snap);
+      activeRunIdRef.current = snap.state.run_id;
+      return;
+    }
     upsertSnapshot(snap);
-    setChat(chatRes.items);
-    setArtifacts(artRes.items);
-    if (accessRes) {
+    if (!isFresh()) return;
+    if (chatRes) setChat(chatRes.items);
+    if (!isFresh()) return;
+    if (artRes) setArtifacts(artRes.items);
+    if (accessRes && isFresh()) {
       setRepos((prev) => {
         const repo = prev[snap.state.repository];
         if (!repo) return prev;
         return { ...prev, [snap.state.repository]: { ...repo, leaderAccess: accessRes } };
       });
     }
-    if (inspector.kind === 'worker') {
-      const logRes = await client.getLogs(activeRunId, inspector.attemptId, 50).catch(() => ({ entries: [] }));
+    if (
+      logAttemptId &&
+      logRes &&
+      isFresh() &&
+      inspectorRef.current.kind === 'worker' &&
+      inspectorRef.current.attemptId === logAttemptId
+    ) {
       setLogs(logRes.entries);
     }
-  }, [activeRunId, client, inspector, upsertSnapshot]);
+  }, [client, resetEpochState, upsertSnapshot]);
 
   const connect = useCallback(
     async (newToken: string) => {
       const trimmed = newToken.trim();
+      const gen = ++connectGenRef.current;
+      if (!trimmed) {
+        tokenRef.current = '';
+        setToken('');
+        setConnected(false);
+        clearSessionToken();
+        return;
+      }
       tokenRef.current = trimmed;
+      let meta: { api: string; version: string; instance_epoch: string };
       try {
-        await client.meta();
+        meta = await client.meta();
       } catch (err) {
+        if (gen !== connectGenRef.current) return;
         tokenRef.current = '';
         setToken('');
         setConnected(false);
         clearSessionToken();
         throw err;
       }
+      if (gen !== connectGenRef.current) return;
+      resetEpochState(meta.instance_epoch);
       saveSessionToken(trimmed);
       setToken(trimmed);
       setConnected(true);
       await Promise.all([loadCatalog(), refreshAllRuns()]);
     },
-    [client, loadCatalog, refreshAllRuns],
+    [client, loadCatalog, refreshAllRuns, resetEpochState],
   );
 
   const disconnect = useCallback(() => {
+    connectGenRef.current += 1;
+    activeReqGenRef.current += 1;
     clearSessionToken();
     tokenRef.current = '';
+    activeRunIdRef.current = '';
+    inspectorRef.current = { kind: 'none' };
+    instanceEpochRef.current = '';
     setToken('');
     setConnected(false);
+    setSnapshots({});
+    setChat([]);
+    setLogs([]);
+    setArtifacts([]);
+    setPreviewReply('');
+    setProfiles([]);
+    setModels([]);
+    setErrors({});
+    setMutedDriftKeys(new Set());
+    setInspector({ kind: 'none' });
     setModal('connect');
   }, []);
 
@@ -280,6 +440,33 @@ export function CentralProvider({ children }: { children: ReactNode }) {
     };
   }, [connected, activeRunId, refreshActive]);
 
+  // Fetch logs immediately when a worker inspector opens, and clear when it closes or changes.
+  const workerAttemptId = inspector.kind === 'worker' ? inspector.attemptId : '';
+  useEffect(() => {
+    setLogs([]);
+    if (!workerAttemptId || !connected || !activeRunId || !tokenRef.current) return;
+    let alive = true;
+    const runId = activeRunId;
+    void client
+      .getLogs(runId, workerAttemptId, 50)
+      .then((logRes) => {
+        if (
+          !alive ||
+          !tokenRef.current ||
+          runId !== activeRunIdRef.current ||
+          inspectorRef.current.kind !== 'worker' ||
+          inspectorRef.current.attemptId !== workerAttemptId
+        ) {
+          return;
+        }
+        setLogs(logRes.entries);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [client, connected, activeRunId, workerAttemptId]);
+
   // Background multi-repo polling (4.5s) for Sidebar status dots & Global Attention.
   useEffect(() => {
     if (!connected) return;
@@ -301,14 +488,20 @@ export function CentralProvider({ children }: { children: ReactNode }) {
   }, [activeRun]);
 
   useEffect(() => {
+    setPreviewReply('');
     if (!connected || !activeRunId || !liveLeaderAttempt) {
-      setPreviewReply('');
       return;
     }
     const ac = new AbortController();
-    void streamLeaderPreview(activeRunId, liveLeaderAttempt, tokenRef.current, setPreviewReply, ac.signal).catch(
-      () => undefined,
-    );
+    void streamLeaderPreview(
+      activeRunId,
+      liveLeaderAttempt,
+      tokenRef.current,
+      (text) => {
+        if (!ac.signal.aborted) setPreviewReply(text);
+      },
+      ac.signal,
+    ).catch(() => undefined);
     return () => ac.abort();
   }, [connected, activeRunId, liveLeaderAttempt]);
 
@@ -354,12 +547,26 @@ export function CentralProvider({ children }: { children: ReactNode }) {
 
   const selectRepo = useCallback(
     (repository: string) => {
+      const nextRepo = repos[repository];
+      const nextRunId = nextRepo && !nextRepo.newDraft ? nextRepo.activeRunId : '';
+      if (nextRunId !== activeRunIdRef.current) {
+        activeReqGenRef.current += 1;
+        activeRunIdRef.current = nextRunId;
+        setChat([]);
+        setLogs([]);
+        setArtifacts([]);
+        setPreviewReply('');
+      }
+      inspectorRef.current = { kind: 'none' };
       setSelectedRepo(repository);
       setCenterView('repo');
       setInspector({ kind: 'none' });
-      const runId = repos[repository]?.activeRunId;
-      const snap = runId ? snapshots[runId] : undefined;
-      setActiveTabState(prefs.repos[repository]?.lastTab ?? defaultTabForRun(snap));
+      if (nextRepo?.newDraft) {
+        setActiveTabState('leader');
+      } else {
+        const snap = nextRunId ? snapshots[nextRunId] : undefined;
+        setActiveTabState(prefs.repos[repository]?.lastTab ?? defaultTabForRun(snap));
+      }
       setPrefs((prev) => ({ ...prev, selectedRepo: repository }));
     },
     [prefs.repos, repos, snapshots],
@@ -367,17 +574,44 @@ export function CentralProvider({ children }: { children: ReactNode }) {
 
   const selectRun = useCallback(
     (repository: string, runId: string) => {
+      if (runId !== activeRunIdRef.current) {
+        activeReqGenRef.current += 1;
+        activeRunIdRef.current = runId;
+        setChat([]);
+        setLogs([]);
+        setArtifacts([]);
+        setPreviewReply('');
+      }
+      inspectorRef.current = { kind: 'none' };
       setSelectedRepo(repository);
       setCenterView('repo');
       setInspector({ kind: 'none' });
-      setRepos((prev) => ({
-        ...prev,
-        [repository]: {
-          ...(prev[repository] ?? { repository, runIds: [runId], leaderAccess: null }),
-          activeRunId: runId,
-          newDraft: false,
-        },
-      }));
+      setRepos((prev) => {
+        const existing = prev[repository];
+        if (!existing) {
+          return {
+            ...prev,
+            [repository]: {
+              repository,
+              runIds: [runId],
+              activeRunId: runId,
+              newDraft: false,
+              leaderAccess: null,
+            },
+          };
+        }
+        const hasRun = existing.runIds.includes(runId);
+        if (hasRun && existing.activeRunId === runId && !existing.newDraft) return prev;
+        return {
+          ...prev,
+          [repository]: {
+            ...existing,
+            runIds: hasRun ? existing.runIds : [...existing.runIds, runId],
+            activeRunId: runId,
+            newDraft: false,
+          },
+        };
+      });
       setActiveTabState(defaultTabForRun(snapshots[runId]));
       setPrefs((prev) => ({ ...prev, selectedRepo: repository }));
     },
@@ -385,6 +619,9 @@ export function CentralProvider({ children }: { children: ReactNode }) {
   );
 
   const startNewDraft = useCallback((repository: string) => {
+    activeReqGenRef.current += 1;
+    activeRunIdRef.current = '';
+    inspectorRef.current = { kind: 'none' };
     setSelectedRepo(repository);
     setCenterView('repo');
     setInspector({ kind: 'none' });
@@ -399,6 +636,8 @@ export function CentralProvider({ children }: { children: ReactNode }) {
     setChat([]);
     setLogs([]);
     setArtifacts([]);
+    setPreviewReply('');
+    setPrefs((prev) => ({ ...prev, selectedRepo: repository }));
   }, []);
 
   const setActiveTab = useCallback(
@@ -414,19 +653,29 @@ export function CentralProvider({ children }: { children: ReactNode }) {
     [selectedRepo],
   );
 
+  const openInspector = useCallback((target: InspectorTarget) => {
+    inspectorRef.current = target;
+    setInspector(target);
+  }, []);
+
+  const closeInspector = useCallback(() => {
+    inspectorRef.current = { kind: 'none' };
+    setInspector({ kind: 'none' });
+  }, []);
+
   const openAttention = useCallback(
     (item: AttentionItem) => {
       selectRun(item.repo, item.runId);
       if (item.kind === 'inbox' && item.inboxKey) {
-        setInspector({ kind: 'inbox', key: item.inboxKey });
+        openInspector({ kind: 'inbox', key: item.inboxKey });
       } else if (item.kind === 'plan') {
         setActiveTabState('plan');
       } else if (item.driftIssue) {
         setActiveTabState('workers');
-        setInspector({ kind: 'drift', issue: item.driftIssue });
+        openInspector({ kind: 'drift', issue: item.driftIssue });
       }
     },
-    [selectRun],
+    [openInspector, selectRun],
   );
 
   const setRepoDraft = useCallback((repository: string, draft: string) => {
@@ -461,7 +710,12 @@ export function CentralProvider({ children }: { children: ReactNode }) {
     (attempt: AttemptView) => {
       if (!activeRun) return;
       const key = driftMuteKey(attempt.attempt_id, driftDetectedWorld(attempt, activeRun.state));
-      setMutedDriftKeys((prev) => new Set(prev).add(key));
+      setMutedDriftKeys((prev) => {
+        if (prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
     },
     [activeRun],
   );
@@ -502,54 +756,100 @@ export function CentralProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const value: CentralContextValue = {
-    client,
-    token,
-    connected,
-    theme: prefs.theme,
-    sidebarCollapsed: prefs.sidebarCollapsed,
-    prefs,
-    repos,
-    snapshots,
-    selectedRepo,
-    activeRun,
-    centerView,
-    activeTab,
-    inspector,
-    modal,
-    profiles,
-    models,
-    chat,
-    logs,
-    artifacts,
-    previewReply,
-    mutedDriftKeys,
-    errors,
-    connect,
-    disconnect,
-    toggleTheme,
-    toggleSidebar,
-    addRepo,
-    selectRepo,
-    selectRun,
-    startNewDraft,
-    setCenterView,
-    setActiveTab,
-    openAttention,
-    openInspector: setInspector,
-    closeInspector: () => setInspector({ kind: 'none' }),
-    setModal,
-    setRepoDraft,
-    setRepoMode,
-    setRepoDefaults,
-    muteAttempt,
-    runAction,
-    isPending,
-    clearError,
-    refreshActive,
-    refreshAllRuns,
-    loadCatalog,
-  };
+  const value: CentralContextValue = useMemo(
+    () => ({
+      client,
+      token,
+      connected,
+      theme: prefs.theme,
+      sidebarCollapsed: prefs.sidebarCollapsed,
+      prefs,
+      repos,
+      snapshots,
+      selectedRepo,
+      activeRun,
+      centerView,
+      activeTab,
+      inspector,
+      modal,
+      profiles,
+      models,
+      chat,
+      logs,
+      artifacts,
+      previewReply,
+      mutedDriftKeys,
+      errors,
+      connect,
+      disconnect,
+      toggleTheme,
+      toggleSidebar,
+      addRepo,
+      selectRepo,
+      selectRun,
+      startNewDraft,
+      setCenterView,
+      setActiveTab,
+      openAttention,
+      openInspector,
+      closeInspector,
+      setModal,
+      setRepoDraft,
+      setRepoMode,
+      setRepoDefaults,
+      muteAttempt,
+      runAction,
+      isPending,
+      clearError,
+      refreshActive,
+      refreshAllRuns,
+      loadCatalog,
+    }),
+    [
+      client,
+      token,
+      connected,
+      prefs,
+      repos,
+      snapshots,
+      selectedRepo,
+      activeRun,
+      centerView,
+      activeTab,
+      inspector,
+      modal,
+      profiles,
+      models,
+      chat,
+      logs,
+      artifacts,
+      previewReply,
+      mutedDriftKeys,
+      errors,
+      connect,
+      disconnect,
+      toggleTheme,
+      toggleSidebar,
+      addRepo,
+      selectRepo,
+      selectRun,
+      startNewDraft,
+      setActiveTab,
+      openAttention,
+      openInspector,
+      closeInspector,
+      setRepoDraft,
+      setRepoMode,
+      setRepoDefaults,
+      muteAttempt,
+      runAction,
+      isPending,
+      clearError,
+      refreshActive,
+      refreshAllRuns,
+      loadCatalog,
+    ],
+  );
 
   return <CentralContext.Provider value={value}>{children}</CentralContext.Provider>;
 }

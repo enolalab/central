@@ -35,6 +35,7 @@ export async function streamLeaderPreview(
       const frames = buffer.split('\n\n');
       buffer = frames.pop() ?? '';
       for (const frame of frames) {
+        if (signal.aborted) return;
         let eventName = '';
         const dataLines: string[] = [];
         for (const line of frame.split('\n')) {
