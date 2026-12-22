@@ -1059,3 +1059,200 @@ async fn transient_error_after_debounce_deadline_backs_off_instead_of_spinning()
         "dirty-1"
     );
 }
+
+#[tokio::test]
+async fn drift_pass_with_sync_advances_sync_queue_on_auto_restart_head_change() {
+    use central_application::ports::workspace::{
+        AutoIntegrationReport, AutoIntegrationRequest, CandidateRef, IntegrationCandidate,
+        IntegrationRequest, PromoteRequest, PromotionReceipt, SnapshotRequest, WorkspaceManager,
+        WorkspaceRef, WorkspaceRequest,
+    };
+    use central_application::ports::{SyncIntake, UserSyncIntent};
+    use central_domain::DriftPolicy;
+    use central_server::scan::drift_pass_with_sync;
+
+    struct FakeWs {
+        latest: Mutex<Option<String>>,
+    }
+    #[async_trait]
+    impl WorkspaceManager for FakeWs {
+        async fn snapshot(
+            &self,
+            _req: SnapshotRequest,
+        ) -> Result<central_application::ports::workspace::InputSnapshot, AppError> {
+            unimplemented!()
+        }
+        async fn create(&self, _req: WorkspaceRequest) -> Result<WorkspaceRef, AppError> {
+            unimplemented!()
+        }
+        async fn seal(&self, _ws: &WorkspaceRef) -> Result<CandidateRef, AppError> {
+            unimplemented!()
+        }
+        async fn verify_seal(&self, _c: &CandidateRef) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn prepare_integration(
+            &self,
+            _req: IntegrationRequest,
+        ) -> Result<IntegrationCandidate, AppError> {
+            unimplemented!()
+        }
+        async fn promote(&self, _req: PromoteRequest) -> Result<PromotionReceipt, AppError> {
+            unimplemented!()
+        }
+        async fn recover_promotion(
+            &self,
+            _run: RunId,
+            _ref_name: &str,
+        ) -> Result<PromotionReceipt, AppError> {
+            unimplemented!()
+        }
+        async fn auto_integrate(
+            &self,
+            _req: AutoIntegrationRequest,
+        ) -> Result<AutoIntegrationReport, AppError> {
+            unimplemented!()
+        }
+        async fn remove_workspace(&self, _ws: &WorkspaceRef) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn seal_live(&self, _attempt: AttemptId) -> Result<CandidateRef, AppError> {
+            unimplemented!()
+        }
+        async fn latest_synced_commit(
+            &self,
+            _run: RunId,
+            _repo: &str,
+        ) -> Result<Option<String>, AppError> {
+            Ok(self.latest.lock().unwrap().clone())
+        }
+        async fn live_workspace_ref(
+            &self,
+            _attempt: AttemptId,
+        ) -> Result<Option<WorkspaceRef>, AppError> {
+            Ok(None)
+        }
+    }
+
+    struct RecordingSyncIntake {
+        queued: Mutex<Vec<(RunId, String, String)>>,
+    }
+    #[async_trait]
+    impl SyncIntake for RecordingSyncIntake {
+        async fn queue_user_commit(
+            &self,
+            run: RunId,
+            repository: &str,
+            commit: &str,
+        ) -> Result<UserSyncIntent, AppError> {
+            self.queued
+                .lock()
+                .unwrap()
+                .push((run, repository.to_string(), commit.to_string()));
+            Ok(UserSyncIntent {
+                run,
+                commit: commit.to_string(),
+                repository: repository.to_string(),
+                dirty_fingerprint: "clean".to_string(),
+            })
+        }
+    }
+
+    let h = Harness::new("auto-restart-head-sync");
+    let repo = temp_dir("auto-restart-head-sync-repo");
+    let run_id = RunId::from_u128(32);
+    h.seed_run(
+        run_id,
+        &repo,
+        RunControl::Running,
+        TaskStatus::Running,
+        Some(AttemptStatus::Running),
+        HEAD_A,
+        "clean",
+    )
+    .await;
+
+    // Enable auto_cancel_on_stale = true.
+    let runtime = central_application::Runtime::new(
+        Arc::clone(&h.store),
+        Arc::clone(&h.clock) as Arc<dyn Clock>,
+        Arc::clone(&h.ids) as Arc<dyn IdSource>,
+        Arc::clone(&h.agent),
+        run_id,
+    )
+    .with_system_actor(h.actor.id);
+    runtime
+        .execute(
+            h.actor.clone(),
+            CommandEnvelope {
+                id: h.ids.next_command_id(),
+                expected_revision: None,
+                command: Command::SetDriftPolicy {
+                    policy: DriftPolicy {
+                        auto_cancel_on_stale: true,
+                        max_auto_restarts_per_task: 2,
+                        global_config_patterns: Vec::new(),
+                    },
+                },
+            },
+        )
+        .await
+        .expect("set drift policy");
+
+    // Seed base AttemptValidityRecord matching what StartDispatch writes in production.
+    let attempt_id = AttemptId::from_u128(100 + run_id.0.as_u128());
+    let mut loaded = h.load(run_id).await;
+    let base_world = loaded.world_state.clone().expect("base world_state");
+    loaded.attempt_validity.insert(
+        attempt_id,
+        central_domain::AttemptValidityRecord {
+            base_world,
+            footprint: central_domain::ResourceFootprint {
+                declared_scope: vec!["src/head.rs".to_string()],
+                observed_paths: BTreeSet::from(["src/head.rs".to_string()]),
+            },
+            validity: central_domain::ExecutionValidity::Valid,
+            auto_cancel_requested: false,
+        },
+    );
+    let rev = loaded.revision;
+    h.store
+        .replace_state(&loaded, rev)
+        .await
+        .expect("seed attempt validity");
+
+    let observer = Arc::new(FakeWorldObserver::new());
+    observer.set_snapshot(&repo, HEAD_B, "clean", &[]);
+    let observer_dyn: Arc<dyn WorldObserver> = Arc::clone(&observer) as Arc<dyn WorldObserver>;
+    let clock: Arc<dyn Clock> = Arc::clone(&h.clock) as Arc<dyn Clock>;
+    let ids: Arc<dyn IdSource> = Arc::clone(&h.ids) as Arc<dyn IdSource>;
+    let ws: Arc<dyn WorkspaceManager> = Arc::new(FakeWs {
+        latest: Mutex::new(Some(HEAD_A.to_string())),
+    });
+    let intake_impl = Arc::new(RecordingSyncIntake {
+        queued: Mutex::new(Vec::new()),
+    });
+    let intake: Arc<dyn SyncIntake> = Arc::clone(&intake_impl) as Arc<dyn SyncIntake>;
+    let mut pending = HashMap::new();
+
+    let committed = drift_pass_with_sync(
+        &h.store,
+        &clock,
+        &ids,
+        &h.agent,
+        &h.actor,
+        &observer_dyn,
+        Some(&ws),
+        Some(&intake),
+        &mut pending,
+        Instant::now(),
+    )
+    .await;
+    assert_eq!(committed, 1);
+    let queued = intake_impl.queued.lock().unwrap().clone();
+    assert_eq!(
+        queued,
+        vec![(run_id, repo.to_string_lossy().into_owned(), HEAD_B.to_string())],
+        "auto-restart must queue observed HEAD_B for sync"
+    );
+}

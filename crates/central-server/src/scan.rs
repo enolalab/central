@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 use central_application::contracts::AppError;
 use central_application::inbox::SecretVault;
 use central_application::ports::workspace::WorkspaceManager;
-use central_application::ports::{AgentGateway, Clock, IdSource, ObservedWorld, Store, WorldObserver};
+use central_application::ports::{
+    AgentGateway, Clock, IdSource, ObservedWorld, Store, SyncIntake, WorldObserver,
+};
 use central_application::redaction::redact_text;
 use central_application::scheduler::{Scheduler, SchedulerConfig};
 use central_application::validity::{record_external_change_if_drifted, refresh_attempt_footprint};
@@ -205,6 +207,34 @@ pub async fn drift_pass(
     pending_dirty: &mut HashMap<PathBuf, (ObservedWorld, Instant)>,
     now_instant: Instant,
 ) -> usize {
+    drift_pass_with_sync(
+        store,
+        clock,
+        ids,
+        agent,
+        actor,
+        observer,
+        workspace,
+        None,
+        pending_dirty,
+        now_instant,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn drift_pass_with_sync(
+    store: &Arc<dyn Store>,
+    clock: &Arc<dyn Clock>,
+    ids: &Arc<dyn IdSource>,
+    agent: &Arc<dyn AgentGateway>,
+    actor: &Actor,
+    observer: &Arc<dyn WorldObserver>,
+    workspace: Option<&Arc<dyn WorkspaceManager>>,
+    sync_intake: Option<&Arc<dyn SyncIntake>>,
+    pending_dirty: &mut HashMap<PathBuf, (ObservedWorld, Instant)>,
+    now_instant: Instant,
+) -> usize {
     let run_ids = match store.list_run_ids().await {
         Ok(ids) => ids,
         Err(error) => {
@@ -325,7 +355,44 @@ pub async fn drift_pass(
         )
         .await
         {
-            Ok(Some(_)) => committed += 1,
+            Ok(Some(_)) => {
+                committed += 1;
+                if source == ChangeSource::RepositoryHead
+                    && state.drift_policy.auto_cancel_on_stale
+                {
+                    if let (Some(ws), Some(intake)) = (workspace, sync_intake) {
+                        if let Ok(Some(after)) = store.load(run_id).await {
+                            let auto_restart_pending = !after.pending_stale_restarts.is_empty()
+                                || after
+                                    .attempt_validity
+                                    .values()
+                                    .any(|rec| rec.auto_cancel_requested);
+                            if auto_restart_pending {
+                                if let Ok(Some(latest_synced)) =
+                                    ws.latest_synced_commit(run_id, &state.repository).await
+                                {
+                                    if latest_synced != observed.snapshot.head_ref {
+                                        if let Err(error) = intake
+                                            .queue_user_commit(
+                                                run_id,
+                                                &state.repository,
+                                                &observed.snapshot.head_ref,
+                                            )
+                                            .await
+                                        {
+                                            log_drift_error(
+                                                "auto-restart HEAD sync",
+                                                &repo_path,
+                                                &error,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Ok(None) => {}
             Err(error) => {
                 if source == ChangeSource::WorkingTreeDirty {
@@ -427,6 +494,42 @@ pub async fn tick_all_with_drift(
     pending_dirty: &mut HashMap<PathBuf, (ObservedWorld, Instant)>,
     last_tick: &mut HashMap<RunId, Timestamp>,
 ) -> (usize, usize, usize) {
+    tick_all_with_drift_and_sync(
+        store,
+        clock,
+        ids,
+        agent,
+        actor,
+        config,
+        secrets,
+        workspace,
+        world_observer,
+        drift_urgent,
+        scan_notify,
+        None,
+        pending_dirty,
+        last_tick,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn tick_all_with_drift_and_sync(
+    store: &Arc<dyn Store>,
+    clock: &Arc<dyn Clock>,
+    ids: &Arc<dyn IdSource>,
+    agent: &Arc<dyn AgentGateway>,
+    actor: &Actor,
+    config: &ScanConfig,
+    secrets: &Arc<SecretVault>,
+    workspace: Option<Arc<dyn WorkspaceManager>>,
+    world_observer: Option<Arc<dyn WorldObserver>>,
+    drift_urgent: Option<Arc<AtomicBool>>,
+    scan_notify: Option<Arc<Notify>>,
+    sync_intake: Option<&Arc<dyn SyncIntake>>,
+    pending_dirty: &mut HashMap<PathBuf, (ObservedWorld, Instant)>,
+    last_tick: &mut HashMap<RunId, Timestamp>,
+) -> (usize, usize, usize) {
     let scheduler = match scheduler_for(
         store,
         clock,
@@ -482,7 +585,7 @@ pub async fn tick_all_with_drift(
     });
     if let Some(observer) = &world_observer {
         if urgent || dirty_due || any_due {
-            drift_pass(
+            drift_pass_with_sync(
                 store,
                 clock,
                 ids,
@@ -490,6 +593,7 @@ pub async fn tick_all_with_drift(
                 actor,
                 observer,
                 workspace.as_ref(),
+                sync_intake,
                 pending_dirty,
                 now_instant,
             )
@@ -536,6 +640,7 @@ pub fn spawn_scan_loop(
     workspace: Option<Arc<dyn WorkspaceManager>>,
     world_observer: Option<Arc<dyn WorldObserver>>,
     drift_urgent: Option<Arc<AtomicBool>>,
+    sync_intake: Option<Arc<dyn SyncIntake>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_tick: HashMap<RunId, Timestamp> = HashMap::new();
@@ -547,7 +652,7 @@ pub fn spawn_scan_loop(
                 _ = tokio::time::sleep(delay) => {}
                 _ = notify.notified() => {}
             }
-            tick_all_with_drift(
+            tick_all_with_drift_and_sync(
                 &store,
                 &clock,
                 &ids,
@@ -559,6 +664,7 @@ pub fn spawn_scan_loop(
                 world_observer.clone(),
                 drift_urgent.clone(),
                 Some(Arc::clone(&notify)),
+                sync_intake.as_ref(),
                 &mut pending_dirty,
                 &mut last_tick,
             )

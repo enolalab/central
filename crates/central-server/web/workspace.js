@@ -1487,6 +1487,9 @@ function renderDriftModalContents(workspace, target, ops = defaultDriftOps(works
         appendDriftKvRow(meta, 'World nền', attempt.base_world_revision);
         appendDriftKvRow(meta, 'World phát hiện', target.detectedAtWorld ?? driftDetectedWorld(attempt, state));
     }
+    if (state?.world_state?.head_ref && (candidate?.drift_source === 'repository_head' || attempt?.drift_source === 'repository_head')) {
+        appendDriftKvRow(meta, 'HEAD mới', String(state.world_state.head_ref).slice(0, 12));
+    }
     if (task?.objective) contents.push(node('p', String(task.objective), 'b'));
     const restartBanner = buildAutoRestartBanner(task, state?.drift_policy);
     if (restartBanner) contents.push(restartBanner);

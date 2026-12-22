@@ -262,6 +262,18 @@ pub async fn post_drift_check(
             impacted.insert(aid.to_string());
         }
     }
+    let synced_commit = if changes_recorded > 0
+        && after.drift_policy.auto_cancel_on_stale
+        && (!after.pending_stale_restarts.is_empty()
+            || after
+                .attempt_validity
+                .values()
+                .any(|rec| rec.auto_cancel_requested))
+    {
+        sync_observed_head_if_lagging(&state, run_id, &after).await
+    } else {
+        None
+    };
     if changes_recorded > 0 {
         state.scan_notify.notify_one();
     }
@@ -270,6 +282,7 @@ pub async fn post_drift_check(
         "world_state": project_world_state(after.world_state.as_ref()),
         "changes_recorded": changes_recorded,
         "impacted_attempts": impacted.into_iter().collect::<Vec<_>>(),
+        "synced_commit": synced_commit,
     })))
 }
 
@@ -322,6 +335,81 @@ fn attempt_resources(run_state: &RunState, attempt: AttemptId) -> Vec<String> {
         .collect()
 }
 
+fn can_sync_before_restart(run_state: &RunState, attempt: AttemptId) -> bool {
+    if run_state.control != RunControl::Running || !run_state.holds.is_empty() {
+        return false;
+    }
+    let Some(attempt_state) = run_state.attempts.get(&attempt) else {
+        return false;
+    };
+    let is_invalid = run_state
+        .attempt_validity
+        .get(&attempt)
+        .is_some_and(|rec| !rec.validity.is_valid());
+    let task_blocked = run_state
+        .drift_blocked_tasks
+        .contains(&attempt_state.task_id);
+    is_invalid || task_blocked
+}
+
+async fn sync_observed_head_if_lagging(
+    state: &AppState,
+    run_id: RunId,
+    run_state: &RunState,
+) -> Option<String> {
+    if run_state.repository.trim().is_empty() || !Path::new(&run_state.repository).is_dir() {
+        return None;
+    }
+    let latest_synced = match state
+        .workspace
+        .latest_synced_commit(run_id, Path::new(&run_state.repository))
+    {
+        Ok(Some(commit)) => commit,
+        _ => return None,
+    };
+    let mut target_head = None;
+    if let Ok(Some(observer)) = super::results::observer_for_run(state, run_id).await {
+        if let Ok(observed) = observer
+            .observe_snapshot(Path::new(&run_state.repository), state.clock.now())
+            .await
+        {
+            if run_state.world_state.as_ref().map(|w| w.head_ref.as_str())
+                != Some(observed.snapshot.head_ref.as_str())
+            {
+                let _ = record_external_change_if_drifted(
+                    &runtime_for(state, run_id),
+                    observer,
+                    Path::new(&run_state.repository),
+                    ChangeSource::RepositoryHead,
+                    "drift_recovery_sync",
+                    Some(&observed),
+                )
+                .await;
+            }
+            target_head = Some(observed.snapshot.head_ref);
+        }
+    }
+    if target_head.is_none() {
+        target_head = run_state.world_state.as_ref().map(|w| w.head_ref.clone());
+    }
+    let head_ref = target_head?;
+    if head_ref.trim().is_empty() || head_ref == latest_synced {
+        return None;
+    }
+    match central_application::user_sync::queue_sync(
+        &*state.store,
+        &*state.sync_intake,
+        run_id,
+        None,
+        &head_ref,
+    )
+    .await
+    {
+        Ok(queued) => Some(queued.commit),
+        Err(_) => None,
+    }
+}
+
 /// `POST /v1/runs/{id}/attempts/{attempt}/restart`
 pub async fn post_attempt_restart(
     State(state): State<AppState>,
@@ -344,13 +432,21 @@ pub async fn post_attempt_restart(
             )
         })?
     };
-    let run_state = load_run(&state, run_id).await?;
+    let mut run_state = load_run(&state, run_id).await?;
     if !run_state.attempts.contains_key(&attempt) {
         return Err(error_response(
             StatusCode::NOT_FOUND,
             "not_found",
             format!("attempt {attempt} does not belong to run {run_id}"),
         ));
+    }
+    let synced_commit = if can_sync_before_restart(&run_state, attempt) {
+        sync_observed_head_if_lagging(&state, run_id, &run_state).await
+    } else {
+        None
+    };
+    if synced_commit.is_some() {
+        run_state = load_run(&state, run_id).await?;
     }
     let handover_input = match parsed.mode {
         RestartMode::Handover => {
@@ -385,6 +481,7 @@ pub async fn post_attempt_restart(
         "receipt": encode_json(&receipt, "receipt")?,
         "new_attempt": new_attempt.to_string(),
         "awaiting_cancel": awaiting_cancel,
+        "synced_commit": synced_commit,
     })))
 }
 
@@ -566,6 +663,12 @@ pub async fn post_stale_repair(
     }
 
     let after_assess = load_run(&state, run_id).await?;
+    let synced_commit = sync_observed_head_if_lagging(&state, run_id, &after_assess).await;
+    let after_assess = if synced_commit.is_some() {
+        load_run(&state, run_id).await?
+    } else {
+        after_assess
+    };
     let diff = read_only_drift_diff(&state, &after_assess, attempt).await;
     let handover_input = build_drift_handover(&after_assess, attempt, diff.as_deref());
     let new_attempt = state.ids.next_attempt_id();
@@ -591,6 +694,7 @@ pub async fn post_stale_repair(
     Ok(Json(serde_json::json!({
         "receipt": encode_json(&repair_receipt, "receipt")?,
         "new_attempt": new_attempt.to_string(),
+        "synced_commit": synced_commit,
     })))
 }
 
@@ -619,6 +723,7 @@ pub async fn post_stale_discard(
             format!("no stale candidate for attempt {attempt}"),
         )
     })?;
+    let should_sync = cand.reuse == ReuseDecision::NeedsAssessment;
     let current = ReuseBindings {
         input_hash: cand.input_hash.clone(),
         candidate_hash: cand.candidate_hash.clone(),
@@ -640,8 +745,14 @@ pub async fn post_stale_discard(
         )
         .await
         .map_err(app_error_response)?;
+    let synced_commit = if should_sync {
+        sync_observed_head_if_lagging(&state, run_id, &run_state).await
+    } else {
+        None
+    };
     state.scan_notify.notify_one();
     Ok(Json(serde_json::json!({
         "receipt": encode_json(&receipt, "receipt")?,
+        "synced_commit": synced_commit,
     })))
 }

@@ -1030,6 +1030,7 @@ pub async fn run(config: DaemonConfig) -> Result<(), BootstrapError> {
                 >),
             Some(Arc::clone(&world_observer) as Arc<dyn central_application::ports::WorldObserver>),
             Some(Arc::clone(&drift_urgent)),
+            Some(Arc::clone(&state.sync_intake)),
         );
     }
     eprintln!("central-server: listening on {addr}");

@@ -1397,3 +1397,97 @@ fn integration_run_records_sibling_promotion_external_change() {
         sibling_events[0]
     );
 }
+
+#[test]
+fn restart_syncs_observed_head_so_new_attempt_starts_valid() {
+    let task_a = "00000000-0000-0000-0000-000000000001";
+    let (repo, head_c1) = fixture_repo("drift-http-restart-head-sync");
+    let dir = state_dir("drift-http-restart-head-sync-srv");
+    let server = start_server_with_scan(&dir, "200");
+    let token = server.token();
+    let run = setup_repo_run(
+        &server,
+        &repo,
+        &head_c1,
+        950,
+        scoped_plan_json(&["calc.py"], &["notes.txt"]),
+    );
+    let (attempt_1, _) = poll_task_attempt(&server, &run, task_a);
+    let snap_before = get_snapshot(&server, &run);
+    let att_1_before = snap_before["state"]["attempts"]
+        .as_array()
+        .expect("attempts")
+        .iter()
+        .find(|a| a["attempt_id"] == attempt_1)
+        .expect("attempt 1");
+    assert_eq!(att_1_before["validity"], "valid");
+
+    // Move HEAD externally on calc.py without calling /sync manually.
+    std::fs::write(repo.join("calc.py"), "EXTERNAL_HEAD = 2\n").expect("write c2");
+    git(&repo, &["add", "calc.py"]);
+    git(&repo, &["commit", "-m", "external c2"]);
+    let head_c2 = git(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(head_c1, head_c2);
+
+    let (status, body) = post_until_settled(
+        &server,
+        &token,
+        &format!("/v1/runs/{run}/drift/check"),
+        "{}",
+    );
+    assert_eq!(status, 200, "drift check: {body}");
+    let check: Value = serde_json::from_str(&body).expect("check json");
+    let expected_world_rev = check["world_state"]["revision"]
+        .as_u64()
+        .expect("world rev");
+    assert_eq!(check["world_state"]["head_ref"], head_c2);
+
+    // Restart attempt 1 without calling POST /sync first.
+    let (status, body) = http(
+        "POST",
+        &server.addr,
+        &format!("/v1/runs/{run}/attempts/{attempt_1}/restart"),
+        Some(&token),
+        Some(r#"{"mode":"handover"}"#),
+        &[],
+    );
+    assert_eq!(status, 200, "restart: {status} {body}");
+    let restart_res: Value = serde_json::from_str(&body).expect("restart json");
+    let new_attempt = restart_res["new_attempt"]
+        .as_str()
+        .expect("new_attempt")
+        .to_string();
+    assert_eq!(
+        restart_res["synced_commit"].as_str(),
+        Some(head_c2.as_str()),
+        "restart must sync observed HEAD C2: {restart_res}"
+    );
+
+    // Wait for settlement and dispatch of the restarted attempt onto C2.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let snap = get_snapshot(&server, &run);
+        if let Some(att2) = snap["state"]["attempts"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|a| a["attempt_id"] == new_attempt))
+        {
+            if att2["status"] == "Running" {
+                assert_eq!(
+                    att2["base_world_revision"].as_u64(),
+                    Some(expected_world_rev),
+                    "new attempt must anchor at world rev {expected_world_rev}, got: {att2}"
+                );
+                assert_eq!(
+                    att2["validity"], "valid",
+                    "new attempt must start valid on synced C2, got: {att2}"
+                );
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restarted attempt {new_attempt} did not reach Running in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
