@@ -126,9 +126,21 @@ fn release_serves_workspace_but_keeps_api_authenticated() {
         let (status, body) = http("GET", &server.addr, path, Some(&token), None, &[]);
         assert_eq!(status, 404, "unregistered path {path}: {body}");
     }
-    let (status, body) = http("GET", &server.addr, "/app", None, None, &[]);
+    let (status, head, body) = http_full("GET", &server.addr, "/app", None, None, &[]);
     assert_eq!(status, 200, "workspace entry point: {body}");
-    assert!(body.contains("/app/workspace.js"));
+    assert!(body.contains("/app/assets/app.js"));
+    assert!(body.contains("/app/assets/app.css"));
+    let index_head = head.to_ascii_lowercase();
+    assert!(
+        index_head.contains(
+            "content-security-policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+        ),
+        "index CSP header mismatch: {index_head}"
+    );
+    for legacy in ["/app/office.svg", "/app/workspace.js", "/app/design.css"] {
+        let (status, body) = http("GET", &server.addr, legacy, None, None, &[]);
+        assert_eq!(status, 404, "legacy asset {legacy} should be removed: {body}");
+    }
     let origin = format!("http://{}", server.addr);
     let headers = [("Origin", origin.as_str())];
     let (status, _) = http("GET", &server.addr, "/v1/runs", None, None, &headers);
@@ -203,54 +215,45 @@ fn vendor_markdown_assets_are_served_with_csp_and_referenced_by_index() {
     let server = start_server_in(&dir, false);
     let (status, _, index) = http_full("GET", &server.addr, "/app", None, None, &[]);
     assert_eq!(status, 200, "workspace entry point: {index}");
-    let marked_tag = "<script src=\"/app/vendor/marked.js\" defer></script>";
-    let purify_tag = "<script src=\"/app/vendor/purify.js\" defer></script>";
-    let workspace_tag = "<script src=\"/app/workspace.js\" defer></script>";
-    let marked_pos = index
-        .find(marked_tag)
-        .expect("index references marked vendor route");
-    let purify_pos = index
-        .find(purify_tag)
-        .expect("index references purify vendor route");
-    let workspace_pos = index
-        .find(workspace_tag)
-        .expect("index references workspace script");
     assert!(
-        marked_pos < workspace_pos,
-        "marked must load before workspace.js"
+        index.contains("/app/assets/app.js"),
+        "index references bundled app.js"
     );
     assert!(
-        purify_pos < workspace_pos,
-        "purify must load before workspace.js"
+        index.contains("/app/assets/app.css"),
+        "index references bundled app.css"
     );
-    for (path, marker) in [
-        ("/app/vendor/marked.js", "marked"),
-        ("/app/vendor/purify.js", "DOMPurify"),
+    let expected_csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+    for (path, content_type, marker) in [
+        ("/app/assets/app.js", "text/javascript", Some("DOMPurify")),
+        ("/app/assets/app.css", "text/css", None),
     ] {
         let (status, head, body) = http_full("GET", &server.addr, path, None, None, &[]);
-        assert_eq!(status, 200, "vendor asset {path}: {body}");
+        assert_eq!(status, 200, "bundled asset {path}: {body}");
         let head = head.to_ascii_lowercase();
         assert!(
-            head.contains("content-type: text/javascript"),
-            "vendor asset {path} content-type: {head}"
+            head.contains(&format!("content-type: {content_type}")),
+            "bundled asset {path} content-type: {head}"
         );
         assert!(
-            head.contains("content-security-policy:"),
-            "vendor asset {path} CSP header: {head}"
+            head.contains(&format!("content-security-policy: {expected_csp}")),
+            "bundled asset {path} CSP header: {head}"
         );
         assert!(
-            head.contains("script-src 'self'"),
-            "vendor asset {path} CSP keeps script-src 'self': {head}"
+            !head.contains("'unsafe-inline'"),
+            "bundled asset {path} CSP forbids unsafe-inline: {head}"
         );
         assert!(
             head.contains("x-content-type-options: nosniff"),
-            "vendor asset {path} nosniff: {head}"
+            "bundled asset {path} nosniff: {head}"
         );
-        assert!(body.len() > 1000, "vendor asset {path} body too small");
-        assert!(
-            body.contains(marker),
-            "vendor asset {path} should contain {marker}"
-        );
+        assert!(body.len() > 1000, "bundled asset {path} body too small");
+        if let Some(marker) = marker {
+            assert!(
+                body.contains(marker),
+                "bundled asset {path} should contain {marker}"
+            );
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-//! The bundled browser client. Its assets are public and contain no run data.
+//! The bundled Command Cockpit browser client. Its assets are public and contain no run data.
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::IntoResponse;
 
@@ -14,7 +14,7 @@ pub async fn index() -> impl IntoResponse {
             ("referrer-policy", "no-referrer"),
             ("x-content-type-options", "nosniff"),
         ],
-        include_str!("../../web/index.html"),
+        include_str!("../../web/dist/index.html"),
     )
 }
 
@@ -29,41 +29,16 @@ fn asset(kind: &'static str, content: &'static str) -> impl IntoResponse {
     )
 }
 
-pub async fn stylesheet() -> impl IntoResponse {
+pub async fn app_css() -> impl IntoResponse {
     asset(
         "text/css; charset=utf-8",
-        include_str!("../../web/design.css"),
+        include_str!("../../web/dist/assets/app.css"),
     )
 }
 
-pub async fn workspace_stylesheet() -> impl IntoResponse {
-    asset(
-        "text/css; charset=utf-8",
-        include_str!("../../web/workspace.css"),
-    )
-}
-
-pub async fn javascript() -> impl IntoResponse {
+pub async fn app_js() -> impl IntoResponse {
     asset(
         "text/javascript; charset=utf-8",
-        include_str!("../../web/workspace.js"),
+        include_str!("../../web/dist/assets/app.js"),
     )
-}
-
-pub async fn marked_javascript() -> impl IntoResponse {
-    asset(
-        "text/javascript; charset=utf-8",
-        include_str!("../../web/vendor/marked.min.js"),
-    )
-}
-
-pub async fn purify_javascript() -> impl IntoResponse {
-    asset(
-        "text/javascript; charset=utf-8",
-        include_str!("../../web/vendor/purify.min.js"),
-    )
-}
-
-pub async fn office() -> impl IntoResponse {
-    asset("image/svg+xml", include_str!("../../web/office.svg"))
 }
