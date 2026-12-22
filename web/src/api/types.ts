@@ -109,7 +109,7 @@ export interface InboxEntryView {
   preview: string;
   preview_hash: string;
   attempt_id?: string | null;
-  secret?: boolean;
+  is_secret?: boolean;
 }
 
 export interface LeaderTurnView {
@@ -117,7 +117,7 @@ export interface LeaderTurnView {
   intent: 'discuss' | 'plan' | 'revise' | string;
   user: string;
   reply: string | null;
-  proposal: { plan_hash?: string; summary?: string } | null;
+  proposal: string | null;
   error: string | null;
   status: string | null;
 }
@@ -126,8 +126,23 @@ export interface ArtifactView {
   id: string;
   kind: string;
   hash: string;
-  size_bytes?: number;
+  path?: string | null;
+  task_id?: string | null;
   attempt_id?: string | null;
+}
+
+export interface ArtifactContentView {
+  id: string;
+  hash: string;
+  offset: number;
+  truncated: boolean;
+  content_hex: string;
+  content_text: string | null;
+  provenance?: {
+    source_commit: string;
+    candidate_commit: string;
+    workspace: string;
+  } | null;
 }
 
 export interface UsageView {
@@ -202,30 +217,89 @@ export interface ProfileRecord {
   provider: string;
   model: string;
   effort: string;
+  config?: unknown;
+  updated_at?: number;
   capability?: { status: string; detail?: string };
 }
 
 export interface ModelCatalogItem {
   provider: string;
-  model: string;
-  servable?: boolean;
-  efforts?: string[];
+  models: string[];
+  discovered?: string[];
+  reasoning_efforts?: Record<string, { values?: string[]; default?: string }>;
 }
 
 export interface ProviderSettingItem {
   provider: 'codex' | 'muse' | 'opencode';
+  active: boolean;
   configured: boolean;
+  valid_json: boolean;
+  installed: boolean;
   cli_version: string;
   supported_versions: string[];
   models: string[];
-  discovered?: string[];
   enable_catalog_models: boolean;
   revision?: string | null;
 }
 
+export interface ProviderSettingsSaveResult {
+  status: string;
+  restart_required: boolean;
+}
+
 export interface LeaderWorkspaceAccess {
   readable: boolean;
-  reason?: string;
+  reason?: string | null;
+}
+
+export interface EventView {
+  seq: number;
+  run_id: string;
+  kind: string;
+  at: number;
+  payload: unknown;
+}
+
+export interface PlannedCheck {
+  program: string;
+  args?: string[];
+}
+
+export interface IntegrationRunBody {
+  attempt: string;
+  base: string;
+  refName: string;
+  expectedParent: string;
+  approvedPlan: string;
+  checks: {
+    baseline?: PlannedCheck[];
+    affected?: PlannedCheck[];
+    acceptance?: PlannedCheck[];
+  };
+}
+
+export interface IntegrationRunResult {
+  run_id: string;
+  candidate: unknown;
+  worktree: unknown;
+  checks: Array<{
+    program: string;
+    args: string[];
+    exit_code: number;
+    timed_out: boolean;
+    stdout_hash: string;
+    stderr_hash: string;
+  }>;
+  summary: {
+    passed: boolean;
+    baseline_ok: boolean;
+    affected_ok: boolean;
+    acceptance_ok: boolean;
+  };
+  receipt: {
+    previous_head: string;
+    new_head: string;
+  };
 }
 
 export interface DriftCheckResponse {

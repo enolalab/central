@@ -1,13 +1,18 @@
 import type {
+  ArtifactContentView,
   ArtifactView,
   ChatMessageView,
   DriftCheckResponse,
   DriftPolicyView,
+  EventView,
+  IntegrationRunBody,
+  IntegrationRunResult,
   LeaderWorkspaceAccess,
   LogEntryView,
   ModelCatalogItem,
   ProfileRecord,
   ProviderSettingItem,
+  ProviderSettingsSaveResult,
   RestartAttemptResponse,
   ReverifyResponse,
   RunListPage,
@@ -75,6 +80,24 @@ export function createApiClient(getToken: () => string, fetchImpl: typeof fetch 
         runPath(runId, `/logs?limit=${limit}&attempt=${encodeURIComponent(attemptId)}`),
       ),
     getArtifacts: (runId: string) => request<{ items: ArtifactView[] }>(runPath(runId, '/artifacts')),
+    getArtifactContent: (runId: string, artifactId: string, opts?: { offset?: number; limit?: number }) => {
+      const params = new URLSearchParams();
+      if (opts?.offset !== undefined) params.set('offset', String(opts.offset));
+      if (opts?.limit !== undefined) params.set('limit', String(opts.limit));
+      const qs = params.toString();
+      return request<ArtifactContentView>(
+        runPath(runId, `/artifacts/${encodeURIComponent(artifactId)}/content${qs ? `?${qs}` : ''}`),
+      );
+    },
+    listEvents: (runId: string, after?: string | number | null, limit?: number) => {
+      const params = new URLSearchParams();
+      if (after !== undefined && after !== null && after !== '') params.set('after', String(after));
+      if (limit !== undefined) params.set('limit', String(limit));
+      const qs = params.toString();
+      return request<{ items: EventView[]; next_cursor: string | null }>(
+        runPath(runId, `/events${qs ? `?${qs}` : ''}`),
+      );
+    },
     diffPlans: (runId: string, from: string, to: string) =>
       request<Record<string, unknown>>(
         runPath(runId, `/plans/diff?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`),
@@ -82,8 +105,20 @@ export function createApiClient(getToken: () => string, fetchImpl: typeof fetch 
     getLeaderAccess: (runId: string) =>
       request<LeaderWorkspaceAccess>(`/app/runs/${encodeURIComponent(runId)}/leader-workspace-access`),
     listProfiles: () => request<{ items: ProfileRecord[] }>('/v1/profiles'),
-    createProfile: (body: { id?: string; name: string; provider: string; model: string; effort?: string }) =>
-      request<ProfileRecord>('/v1/profiles', body, 'POST'),
+    createProfile: (body: {
+      profile_id?: string;
+      name: string;
+      provider: string;
+      model: string;
+      effort?: string;
+      config?: unknown;
+    }) => request<ProfileRecord>('/v1/profiles', body, 'POST'),
+    setRunProfile: (runId: string, role: 'worker' | 'leader', profile: string | null) =>
+      request<{ run_id: string; receipt: Record<string, unknown>; profile: { role: string; profile: string | null } }>(
+        runPath(runId, '/profile'),
+        { role, profile },
+        'POST',
+      ),
     listModels: () => request<{ items: ModelCatalogItem[] }>('/app/models'),
     listProviderSettings: () => request<{ items: ProviderSettingItem[] }>('/app/provider-settings'),
     saveProviderSetting: (body: {
@@ -92,7 +127,7 @@ export function createApiClient(getToken: () => string, fetchImpl: typeof fetch 
       models: string[];
       enable_catalog_models?: boolean;
       revision?: string | null;
-    }) => request<ProviderSettingItem>('/app/provider-settings', body, 'POST'),
+    }) => request<ProviderSettingsSaveResult>('/app/provider-settings', body, 'POST'),
     sendCommand: (command: Record<string, unknown>, snapshot?: RunSnapshot | null) => {
       const suffix = snapshot ? `?run=${encodeURIComponent(snapshot.state.run_id)}` : '';
       return request<{ run_id?: string; revision?: number; result?: string }>(`/v1/commands${suffix}`, {
@@ -101,20 +136,40 @@ export function createApiClient(getToken: () => string, fetchImpl: typeof fetch 
         command,
       });
     },
+    dispatchRun: (runId: string) =>
+      request<{ run_id: string; dispatched: number; unknown: number; still_pending: number }>(
+        runPath(runId, '/dispatch'),
+        undefined,
+        'POST',
+      ),
     postLeaderChat: (
       runId: string,
       body: { body: string; intent: 'discuss' | 'plan' | 'revise'; assume?: boolean },
     ) => request<Record<string, unknown>>(`/app/runs/${encodeURIComponent(runId)}/leader-chat`, body, 'POST'),
     requestLeaderReview: (runId: string, taskId: string, objective: string) =>
       request<Record<string, unknown>>(runPath(runId, '/leader/review'), { task: taskId, objective }, 'POST'),
+    finishLeaderReview: (runId: string, attemptId: string) =>
+      request<{ run_id: string; receipt: Record<string, unknown>; attempt_id: string }>(
+        runPath(runId, '/leader/finish'),
+        { attempt: attemptId },
+        'POST',
+      ),
     approveInbox: (runId: string, key: string, previewHash: string) =>
       request(runPath(runId, '/inbox/approve'), { key, preview_hash: previewHash }, 'POST'),
     declineInbox: (runId: string, key: string, previewHash: string, reason?: string) =>
       request(runPath(runId, '/inbox/decline'), { key, preview_hash: previewHash, reason }, 'POST'),
     answerInbox: (
       runId: string,
-      body: { key: string; preview_hash: string; message?: string; secret?: string },
+      body: { key: string; preview_hash: string; message?: string; secret?: string; action?: 'decline' | 'cancel' },
     ) => request(runPath(runId, '/inbox/answer'), body, 'POST'),
+    reconcileInbox: (
+      runId: string,
+      body: { session: { provider: string; instance_epoch: string; thread_id: string } },
+    ) => request<{ run_id: string; reconcile: Record<string, unknown> }>(runPath(runId, '/inbox/reconcile'), body, 'POST'),
+    resolveUsage: (runId: string, body: { missing_key: string; note: string }) =>
+      request<Record<string, unknown>>(runPath(runId, '/usage/resolve'), body, 'POST'),
+    runIntegration: (runId: string, body: IntegrationRunBody) =>
+      request<IntegrationRunResult>(runPath(runId, '/integration/run'), body, 'POST'),
     syncCommit: (runId: string, commit: string, repository?: string) =>
       request(runPath(runId, '/sync'), { commit, repository }, 'POST'),
     driftCheck: (runId: string) => request<DriftCheckResponse>(runPath(runId, '/drift/check'), {}, 'POST'),
