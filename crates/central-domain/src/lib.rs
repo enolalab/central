@@ -59,8 +59,8 @@ pub use revision::{
 };
 pub use run::{
     Artifact, Attempt, AttemptSession, AttemptStatus, DiscussionIntent, HoldReason,
-    LeaderDiscussion, Observation, PlanRevision, PlanStatus, ProfileRole, RunControl, RunState,
-    Task, TaskStatus, UsageLedger, VerificationOutcome,
+    LeaderActivity, LeaderDiscussion, Observation, PlanRevision, PlanStatus, ProfileRole,
+    RunControl, RunState, Task, TaskStatus, UsageLedger, VerificationOutcome,
 };
 pub use scheduling::{
     covering_attempt, eligible_tasks, eligible_tasks_ignoring_gate, is_confirmed_terminal,

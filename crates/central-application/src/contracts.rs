@@ -346,6 +346,18 @@ pub struct DispatchSummary {
     pub still_pending: usize,
 }
 
+/// Ephemeral live snapshot of one leader discussion turn (streaming text,
+/// reasoning/thinking summary, and tool activities).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaderPreviewSnapshot {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activities: Vec<central_domain::LeaderActivity>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverySummary {
     pub runs_seen: usize,

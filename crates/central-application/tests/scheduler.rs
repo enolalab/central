@@ -1863,3 +1863,47 @@ async fn tick_records_late_events_once() {
         "a repeated event records exactly once"
     );
 }
+
+#[tokio::test]
+async fn tick_auto_seals_completed_worker_without_mcp_report() {
+    let harness = Harness::new();
+    let (a, _b, _c) = harness.approved_run().await;
+    let profile = seed_profile(&harness, 88);
+    harness.store.mutate_state(harness.run_id, |state| {
+        state.worker_profile = Some(profile);
+    });
+    scheduler_without_base(&harness)
+        .tick(harness.run_id)
+        .await
+        .expect("dispatch tick");
+    let attempt = harness.attempts_of(a)[0].id;
+    {
+        let mut obs = harness.gateway.observations.lock().expect("lock");
+        obs.push(Observation {
+            attempt_id: attempt,
+            provider_epoch: "epoch-1".to_string(),
+            dedup_key: "assistant.reply:turn-1".to_string(),
+            outcome: None,
+            detail: "Completed assessment report.".to_string(),
+        });
+        obs.push(Observation {
+            attempt_id: attempt,
+            provider_epoch: "epoch-1".to_string(),
+            dedup_key: "turn/completed:turn-1".to_string(),
+            outcome: None,
+            detail: "ACP prompt Completed".to_string(),
+        });
+    }
+
+    scheduler_without_base(&harness)
+        .tick(harness.run_id)
+        .await
+        .expect("observe and auto-seal tick");
+
+    let state = harness.load();
+    assert_eq!(state.attempts[&attempt].status, AttemptStatus::Completed);
+    assert_eq!(
+        state.tasks[&a].status,
+        central_domain::TaskStatus::AwaitingVerification
+    );
+}

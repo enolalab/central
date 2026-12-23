@@ -308,6 +308,20 @@ impl AgentGateway for AcpGateway {
             .display()
     }
 
+    fn reply_preview_snapshot(
+        &self,
+        binding: &SessionRef,
+    ) -> Option<central_application::contracts::LeaderPreviewSnapshot> {
+        self.find(binding)
+            .ok()?
+            .progress
+            .lock()
+            .expect("ACP progress")
+            .preview
+            .as_ref()?
+            .snapshot()
+    }
+
     async fn observe(&self, binding: &SessionRef) -> Result<Vec<Observation>, AppError> {
         let session = self.find(binding)?;
         let mut progress = session.progress.lock().expect("ACP progress");
@@ -452,6 +466,16 @@ async fn run_prompt(
                     };
                 }
                 Ok(IncomingFrame::Notification { method, params }) if method == "session/update" => {
+                    if let Some(delta) = wire::thought_chunk(&params, &session.upstream_id) {
+                        if let Some(preview) = &mut session.progress.lock().expect("ACP progress").preview {
+                            preview.append_thinking(delta);
+                        }
+                    }
+                    if let Some(activity) = wire::tool_activity(&params, &session.upstream_id) {
+                        if let Some(preview) = &mut session.progress.lock().expect("ACP progress").preview {
+                            preview.upsert_activity(activity);
+                        }
+                    }
                     if let Some(delta) = wire::assistant_chunk(&params, &session.upstream_id) {
                         // Some agents identify separate assistant messages within a turn.
                         // Keep the latest message so interim commentary cannot break a plan.

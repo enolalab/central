@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Eye, EyeOff, Lock } from 'lucide-react';
 import { Badge, Button } from '../../components/ui';
 import { useCentral } from '../../state/store';
 
@@ -11,6 +12,7 @@ export function InboxInspector({ inboxKey }: { inboxKey: string }) {
   const [reason, setReason] = useState('');
   const [message, setMessage] = useState('');
   const [secretValue, setSecretValue] = useState('');
+  const [showSecret, setShowSecret] = useState(false);
   const [asSecret, setAsSecret] = useState(() => Boolean(entry?.is_secret));
 
   const mountedRef = useRef(true);
@@ -28,6 +30,7 @@ export function InboxInspector({ inboxKey }: { inboxKey: string }) {
   if (entrySig !== syncedSig) {
     setSyncedSig(entrySig);
     setAsSecret(Boolean(entry?.is_secret));
+    setShowSecret(false);
     setReason('');
     setMessage('');
     setSecretValue('');
@@ -50,23 +53,32 @@ export function InboxInspector({ inboxKey }: { inboxKey: string }) {
   const canSubmitAnswer = (asSecret ? secretValue : message).trim().length > 0;
 
   return (
-    <div className="flex flex-col gap-3 text-xs">
-      <Badge tone="amber">{isApproval ? 'Yêu cầu phê duyệt' : 'Câu hỏi đang chờ'}</Badge>
-      <p className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3 whitespace-pre-wrap text-[var(--ink)]">
+    <div className="flex flex-col gap-3.5 text-xs">
+      <div className="flex items-center gap-2">
+        <Badge tone="amber">{isApproval ? 'Yêu cầu phê duyệt' : 'Câu hỏi đang chờ'}</Badge>
+        {asSecret ? (
+          <Badge tone="indigo">
+            <Lock className="h-3 w-3" /> Chỉ giữ trong RAM
+          </Badge>
+        ) : null}
+      </div>
+
+      <p className="rounded-lg border border-[var(--line)] bg-[var(--bg-dim)] p-3 text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--ink)]">
         {entry.preview}
       </p>
-      <div className="font-mono-code break-all text-[10px] text-[var(--muted)]">
+
+      <div className="font-mono-code break-all rounded-md border border-[var(--line)] bg-[var(--bg-dim)] px-2.5 py-1.5 text-[10.5px] text-[var(--muted)]">
         preview_hash: {entry.preview_hash}
       </div>
 
       {isApproval ? (
-        <div className="flex flex-col gap-2">
+        <div className="flex flex-col gap-2.5">
           <input
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             placeholder="Lý do từ chối (bắt buộc)"
             aria-label="Lý do từ chối (bắt buộc)"
-            className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 py-1.5"
+            className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg-dim)] px-3 py-2 text-xs text-[var(--ink)] placeholder:text-[var(--muted)]"
           />
           <div className="flex gap-2">
             <Button
@@ -113,27 +125,42 @@ export function InboxInspector({ inboxKey }: { inboxKey: string }) {
           </div>
         </div>
       ) : (
-        <div className="flex flex-col gap-2">
-          <label className="flex cursor-pointer items-center gap-2">
+        <div className="flex flex-col gap-2.5">
+          <label className="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
             <input
               type="checkbox"
               checked={asSecret}
               onChange={(e) => {
                 setAsSecret(e.target.checked);
+                setShowSecret(false);
                 setSecretValue('');
                 setMessage('');
               }}
             />
             <span>Trả lời bảo mật (chỉ giữ trong RAM, không lưu)</span>
           </label>
-          <input
-            type={asSecret ? 'password' : 'text'}
-            autoComplete="off"
-            value={asSecret ? secretValue : message}
-            onChange={(e) => (asSecret ? setSecretValue(e.target.value) : setMessage(e.target.value))}
-            placeholder={asSecret ? 'Nhập giá trị mật...' : 'Nhập câu trả lời...'}
-            className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 py-1.5"
-          />
+          <div className="flex items-center gap-1.5">
+            <input
+              type={asSecret && !showSecret ? 'password' : 'text'}
+              autoComplete="off"
+              value={asSecret ? secretValue : message}
+              onChange={(e) => (asSecret ? setSecretValue(e.target.value) : setMessage(e.target.value))}
+              placeholder={asSecret ? 'Nhập giá trị mật...' : 'Nhập câu trả lời...'}
+              className="flex-1 rounded-lg border border-[var(--line-strong)] bg-[var(--bg-dim)] px-3 py-2 text-xs text-[var(--ink)] placeholder:text-[var(--muted)]"
+            />
+            {asSecret ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                aria-label={showSecret ? 'Ẩn giá trị mật' : 'Hiện giá trị mật'}
+                onClick={() => setShowSecret((v) => !v)}
+              >
+                {showSecret ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                <span>{showSecret ? 'Ẩn' : 'Hiện'}</span>
+              </Button>
+            ) : null}
+          </div>
           <Button
             variant="primary"
             disabled={isPending(key) || !canSubmitAnswer}
@@ -145,6 +172,7 @@ export function InboxInspector({ inboxKey }: { inboxKey: string }) {
                 ? { key: entry.key, preview_hash: entry.preview_hash, secret: secretValue }
                 : { key: entry.key, preview_hash: entry.preview_hash, message: message.trim() };
               setSecretValue('');
+              setShowSecret(false);
               setMessage('');
               void runAction(key, async () => {
                 await client.answerInbox(runId, payload);

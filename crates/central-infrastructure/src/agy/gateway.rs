@@ -96,6 +96,13 @@ impl AgentGateway for AgyGateway {
         self.acp.reply_preview(session)
     }
 
+    fn reply_preview_snapshot(
+        &self,
+        session: &SessionRef,
+    ) -> Option<central_application::contracts::LeaderPreviewSnapshot> {
+        self.acp.reply_preview_snapshot(session)
+    }
+
     async fn observe(&self, session: &SessionRef) -> Result<Vec<Observation>, AppError> {
         self.acp.observe(session).await
     }

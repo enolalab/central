@@ -49,6 +49,13 @@ export interface PlanRevisionView {
   approved_at?: number | null;
 }
 
+export interface SealedCandidateRef {
+  attempt_id: string;
+  input_hash: string;
+  candidate_hash: string;
+  criteria_hash: string;
+}
+
 export interface TaskView {
   task_id: string;
   plan_hash: string;
@@ -64,6 +71,7 @@ export interface TaskView {
   repair_rounds_used: number;
   auto_restarts_used: number;
   drift_blocked: boolean;
+  sealed_candidate?: SealedCandidateRef | null;
 }
 
 export interface AttemptView {
@@ -112,11 +120,26 @@ export interface InboxEntryView {
   is_secret?: boolean;
 }
 
+export interface LeaderActivityView {
+  id: string;
+  title: string;
+  kind?: string | null;
+  status: string;
+}
+
+export interface LeaderPreviewState {
+  text: string;
+  thinking: string;
+  activities: LeaderActivityView[];
+}
+
 export interface LeaderTurnView {
   attempt_id: string;
   intent: 'discuss' | 'plan' | 'revise' | string;
   user: string;
   reply: string | null;
+  thinking?: string | null;
+  activities?: LeaderActivityView[];
   proposal: string | null;
   error: string | null;
   status: string | null;
@@ -171,6 +194,7 @@ export interface RunStateView {
   worker_profile: string | null;
   leader_profile: string | null;
   world_state: WorldStateView | null;
+  synced_commit?: string | null;
   drift_policy: DriftPolicyView;
   leader_discussion: LeaderTurnView[];
   plans: PlanRevisionView[];

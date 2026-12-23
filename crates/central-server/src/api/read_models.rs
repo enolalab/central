@@ -186,6 +186,13 @@ pub fn project_state(state: &RunState) -> serde_json::Value {
             "intent": turn.intent,
             "user": redact_text(&turn.user),
             "reply": turn.reply.as_ref().map(|text| redact_text(text)),
+            "thinking": turn.thinking.as_ref().map(|text| redact_text(text)),
+            "activities": turn.activities.iter().map(|a| serde_json::json!({
+                "id": a.id,
+                "title": redact_text(&a.title),
+                "kind": a.kind,
+                "status": a.status,
+            })).collect::<Vec<_>>(),
             "proposal": turn.proposal,
             "error": turn.error.as_ref().map(|text| redact_text(text)),
             "status": state.attempts.get(&turn.attempt).map(|attempt| format!("{:?}", attempt.status)),

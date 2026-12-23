@@ -171,6 +171,16 @@ pub enum DiscussionIntent {
     Revise,
 }
 
+/// One tool-call activity emitted by a leader turn (safe title/status summary).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaderActivity {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub status: String,
+}
+
 /// One user message and its isolated leader turn, in conversation order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaderDiscussion {
@@ -181,6 +191,10 @@ pub struct LeaderDiscussion {
     pub intent: DiscussionIntent,
     pub user: String,
     pub reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activities: Vec<LeaderActivity>,
     pub proposal: Option<PlanHash>,
     pub error: Option<String>,
 }

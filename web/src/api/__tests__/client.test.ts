@@ -284,4 +284,34 @@ describe('streamLeaderPreview', () => {
     expect(chunks).toEqual(['partial']);
     expect(cancel).toHaveBeenCalledTimes(1);
   });
+
+  it('parses thinking and tool activities in preview SSE frames', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        sseStream([
+          'event: preview\ndata: {"text":"Hello","thinking":"Step 1","activities":[{"id":"c1","title":"read_file","kind":"read","status":"in_progress"}]}\n\n',
+          'event: done\ndata: {}\n\n',
+        ]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    let lastState: unknown = null;
+    await streamLeaderPreview(
+      'run-1',
+      'att-1',
+      'tok-1',
+      (_text, state) => {
+        lastState = state;
+      },
+      new AbortController().signal,
+    );
+
+    expect(lastState).toEqual({
+      text: 'Hello',
+      thinking: 'Step 1',
+      activities: [{ id: 'c1', title: 'read_file', kind: 'read', status: 'in_progress' }],
+    });
+  });
 });

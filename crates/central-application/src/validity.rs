@@ -24,7 +24,7 @@ const MAX_DRIFT_CAS_RETRIES: usize = 4;
 
 /// Latest durable `(input_hash, candidate_hash, criteria_hash)` seal for `task`,
 /// folding both `Event::WorkerResultRecorded` and `Event::DriftReverified`.
-pub(crate) fn latest_task_seal_from_events(
+pub fn latest_task_seal_from_events(
     events: impl IntoIterator<Item = Event>,
     task: TaskId,
 ) -> Option<(ContentHash, ContentHash, ContentHash)> {

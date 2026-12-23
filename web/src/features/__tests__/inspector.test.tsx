@@ -1400,4 +1400,141 @@ describe('Inspector, Modals & App Command Cockpit', () => {
       await screen.findByText(/Harness của profile đang chọn chưa được kích hoạt trên daemon/i),
     ).toBeInTheDocument();
   });
+
+  it('InboxInspector toggles secret input visibility and WorkerInspector previews artifact content inline', async () => {
+    const run = makeSnapshot('run-art', '/home/user/Code/auth', {
+      tasks: [
+        {
+          task_id: 't1',
+          plan_hash: 'p1',
+          kind: 'code',
+          objective: 'Emit patch',
+          status: 'Completed',
+          depends_on: [],
+          data_depends_on: [],
+          verify: { method: 'cmd', criteria: [] },
+          criteria_hash: 'c1',
+          profile_id: null,
+          max_repair_rounds: 1,
+          repair_rounds_used: 0,
+          auto_restarts_used: 0,
+          drift_blocked: false,
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-1',
+          task_id: 't1',
+          plan_hash: 'p1',
+          status: 'Completed',
+          profile_id: null,
+          created_at: 1,
+          session: null,
+          validity: 'valid',
+          drift_reason: null,
+          drift_source: null,
+          drifted_paths: [],
+          base_world_revision: 1,
+          detected_at_world_revision: null,
+          auto_cancel_requested: false,
+          recommended_action: 'none',
+          predecessor: null,
+        },
+      ],
+      inbox: [
+        {
+          key: 'sec-1',
+          kind: 'question',
+          status: 'Pending',
+          preview: 'Enter API secret',
+          preview_hash: 'sh1',
+          is_secret: true,
+        },
+      ],
+    });
+    setupSeededFetch({
+      runs: [run],
+      onRequest: ({ url }) => {
+        if (url === '/v1/runs/run-art/artifacts') {
+          return jsonResponse({
+            items: [
+              { id: 'art-1', kind: 'patch', hash: 'abc123456789', path: 'src/auth.rs', task_id: 't1', attempt_id: 'att-1' },
+            ],
+          });
+        }
+        if (url.startsWith('/v1/runs/run-art/artifacts/art-1/content')) {
+          return jsonResponse({
+            id: 'art-1',
+            hash: 'abc123456789',
+            offset: 0,
+            truncated: false,
+            content_hex: '',
+            content_text: '@@ -1 +1 @@\n+fn verify() {}',
+          });
+        }
+        return undefined;
+      },
+    });
+
+    render(
+      <CentralProvider>
+        <InboxInspector inboxKey="sec-1" />
+        <WorkerInspector attemptId="att-1" />
+      </CentralProvider>,
+    );
+
+    const secretInput = (await screen.findByPlaceholderText('Nhập giá trị mật...')) as HTMLInputElement;
+    expect(secretInput.type).toBe('password');
+    await userEvent.click(screen.getByRole('button', { name: 'Hiện giá trị mật' }));
+    expect(secretInput.type).toBe('text');
+    await userEvent.click(screen.getByRole('button', { name: 'Ẩn giá trị mật' }));
+    expect(secretInput.type).toBe('password');
+
+    await userEvent.click(await screen.findByRole('button', { name: /src\/auth\.rs/i }));
+    expect(await screen.findByText(/\+fn verify\(\) \{\}/)).toBeInTheDocument();
+  });
+
+  it('ConnectModal toggles token visibility and strips optional Bearer prefix and quotes', async () => {
+    const authHeaders: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        if (headers.Authorization) authHeaders.push(headers.Authorization);
+        if (url === '/v1/meta') {
+          return jsonResponse({ api: 'central', version: '1', instance_epoch: 'ep-conn' });
+        }
+        if (url.startsWith('/v1/runs')) return jsonResponse({ items: [], next_cursor: null });
+        if (url === '/v1/profiles') return jsonResponse({ items: [] });
+        if (url === '/app/models') return jsonResponse({ items: [] });
+        return jsonResponse({ ok: true });
+      }),
+    );
+    sessionStorage.clear();
+
+    render(
+      <CentralProvider>
+        <HarnessControls />
+        <ConnectModal />
+      </CentralProvider>,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: 'Open Connect Modal' }));
+    const dialog = await screen.findByRole('dialog');
+    const tokenInput = within(dialog).getByLabelText('Khoá truy cập') as HTMLInputElement;
+    expect(tokenInput.type).toBe('password');
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Hiện khoá truy cập' }));
+    expect(tokenInput.type).toBe('text');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Ẩn khoá truy cập' }));
+    expect(tokenInput.type).toBe('password');
+
+    await userEvent.type(tokenInput, '"Bearer my-clean-token"');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Kết nối' }));
+
+    await waitFor(() => {
+      expect(authHeaders[0]).toBe('Bearer my-clean-token');
+    });
+  });
 });

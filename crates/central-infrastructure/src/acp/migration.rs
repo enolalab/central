@@ -55,6 +55,13 @@ impl AgentGateway for MigratingGateway {
         self.route(binding).reply_preview(binding)
     }
 
+    fn reply_preview_snapshot(
+        &self,
+        binding: &SessionRef,
+    ) -> Option<central_application::contracts::LeaderPreviewSnapshot> {
+        self.route(binding).reply_preview_snapshot(binding)
+    }
+
     async fn observe(&self, binding: &SessionRef) -> Result<Vec<Observation>, AppError> {
         self.route(binding).observe(binding).await
     }

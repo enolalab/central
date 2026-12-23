@@ -15,6 +15,7 @@ import type {
   ArtifactView,
   AttemptView,
   ChatMessageView,
+  LeaderPreviewState,
   LeaderWorkspaceAccess,
   LogEntryView,
   ModelCatalogItem,
@@ -71,6 +72,7 @@ interface CentralContextValue {
   logs: LogEntryView[];
   artifacts: ArtifactView[];
   previewReply: string;
+  previewState: LeaderPreviewState;
   mutedDriftKeys: Set<string>;
   errors: Record<string, string>;
   connect: (newToken: string) => Promise<void>;
@@ -97,6 +99,7 @@ interface CentralContextValue {
   refreshActive: () => Promise<void>;
   refreshAllRuns: () => Promise<void>;
   loadCatalog: () => Promise<void>;
+  syncRunHead: (run: RunSnapshot) => Promise<boolean>;
 }
 
 const CentralContext = createContext<CentralContextValue | null>(null);
@@ -106,7 +109,6 @@ export function CentralProvider({ children }: { children: ReactNode }) {
   const [prefs, setPrefs] = useState<PreferencesV2>(initialPrefs);
   const [token, setToken] = useState<string>(() => loadSessionToken());
   const tokenRef = useRef(token);
-  tokenRef.current = token;
 
   const client = useMemo(() => createApiClient(() => tokenRef.current), []);
 
@@ -135,7 +137,12 @@ export function CentralProvider({ children }: { children: ReactNode }) {
   const [chat, setChat] = useState<ChatMessageView[]>([]);
   const [logs, setLogs] = useState<LogEntryView[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactView[]>([]);
-  const [previewReply, setPreviewReply] = useState('');
+  const [previewState, setPreviewState] = useState<LeaderPreviewState>({
+    text: '',
+    thinking: '',
+    activities: [],
+  });
+  const previewReply = previewState.text;
   const [mutedDriftKeys, setMutedDriftKeys] = useState<Set<string>>(() => new Set());
   const [pendingMap, setPendingMap] = useState<Record<string, number>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -176,7 +183,7 @@ export function CentralProvider({ children }: { children: ReactNode }) {
     setChat([]);
     setLogs([]);
     setArtifacts([]);
-    setPreviewReply('');
+    setPreviewState({ text: '', thinking: '', activities: [] });
     setErrors({});
     setInspector({ kind: 'none' });
     setSnapshots((prev) => {
@@ -368,7 +375,17 @@ export function CentralProvider({ children }: { children: ReactNode }) {
 
   const connect = useCallback(
     async (newToken: string) => {
-      const trimmed = newToken.trim();
+      let normalized = newToken.trim();
+      if (
+        (normalized.startsWith('"') && normalized.endsWith('"')) ||
+        (normalized.startsWith("'") && normalized.endsWith("'"))
+      ) {
+        normalized = normalized.slice(1, -1).trim();
+      }
+      if (/^bearer\s+/i.test(normalized)) {
+        normalized = normalized.replace(/^bearer\s+/i, '').trim();
+      }
+      const trimmed = normalized;
       const gen = ++connectGenRef.current;
       if (!trimmed) {
         tokenRef.current = '';
@@ -426,7 +443,7 @@ export function CentralProvider({ children }: { children: ReactNode }) {
     setChat([]);
     setLogs([]);
     setArtifacts([]);
-    setPreviewReply('');
+    setPreviewState({ text: '', thinking: '', activities: [] });
     setProfiles([]);
     setModels([]);
     setErrors({});
@@ -505,7 +522,7 @@ export function CentralProvider({ children }: { children: ReactNode }) {
   }, [activeRun]);
 
   useEffect(() => {
-    setPreviewReply('');
+    setPreviewState({ text: '', thinking: '', activities: [] });
     if (!connected || !activeRunId || !liveLeaderAttempt) {
       return;
     }
@@ -514,8 +531,8 @@ export function CentralProvider({ children }: { children: ReactNode }) {
       activeRunId,
       liveLeaderAttempt,
       tokenRef.current,
-      (text) => {
-        if (!ac.signal.aborted) setPreviewReply(text);
+      (_text, nextState) => {
+        if (!ac.signal.aborted) setPreviewState(nextState);
       },
       ac.signal,
     ).catch(() => undefined);
@@ -572,7 +589,7 @@ export function CentralProvider({ children }: { children: ReactNode }) {
         setChat([]);
         setLogs([]);
         setArtifacts([]);
-        setPreviewReply('');
+        setPreviewState({ text: '', thinking: '', activities: [] });
       }
       inspectorRef.current = { kind: 'none' };
       setSelectedRepo(repository);
@@ -597,7 +614,7 @@ export function CentralProvider({ children }: { children: ReactNode }) {
         setChat([]);
         setLogs([]);
         setArtifacts([]);
-        setPreviewReply('');
+        setPreviewState({ text: '', thinking: '', activities: [] });
       }
       inspectorRef.current = { kind: 'none' };
       setSelectedRepo(repository);
@@ -653,7 +670,7 @@ export function CentralProvider({ children }: { children: ReactNode }) {
     setChat([]);
     setLogs([]);
     setArtifacts([]);
-    setPreviewReply('');
+    setPreviewState({ text: '', thinking: '', activities: [] });
     setPrefs((prev) => ({ ...prev, selectedRepo: repository }));
   }, []);
 
@@ -773,6 +790,22 @@ export function CentralProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const syncRunHead = useCallback(
+    async (run: RunSnapshot): Promise<boolean> => {
+      let head = run.state.world_state?.head_ref?.trim() ?? '';
+      if (!head) {
+        const res = await client.driftCheck(run.state.run_id);
+        head = res.world_state?.head_ref?.trim() ?? '';
+      }
+      if (!head) {
+        return false;
+      }
+      await client.syncCommit(run.state.run_id, head, run.state.repository || undefined);
+      return true;
+    },
+    [client],
+  );
+
   const value: CentralContextValue = useMemo(
     () => ({
       client,
@@ -795,6 +828,7 @@ export function CentralProvider({ children }: { children: ReactNode }) {
       logs,
       artifacts,
       previewReply,
+      previewState,
       mutedDriftKeys,
       errors,
       connect,
@@ -821,6 +855,7 @@ export function CentralProvider({ children }: { children: ReactNode }) {
       refreshActive,
       refreshAllRuns,
       loadCatalog,
+      syncRunHead,
     }),
     [
       client,
@@ -841,6 +876,7 @@ export function CentralProvider({ children }: { children: ReactNode }) {
       logs,
       artifacts,
       previewReply,
+      previewState,
       mutedDriftKeys,
       errors,
       connect,
@@ -865,6 +901,7 @@ export function CentralProvider({ children }: { children: ReactNode }) {
       refreshActive,
       refreshAllRuns,
       loadCatalog,
+      syncRunHead,
     ],
   );
 

@@ -205,6 +205,35 @@ export function createApiClient(getToken: () => string, fetchImpl: typeof fetch 
         {},
         'POST',
       ),
+    submitVerdict: (
+      runId: string,
+      body: {
+        task: string;
+        attempt: string;
+        verdict: {
+          version: 1;
+          subjectHash: string;
+          criteriaHash: string;
+          outcome: 'pass' | 'fail' | 'blocked';
+          evidenceIds: string[];
+          findings: string;
+        };
+        context: {
+          verifierThread: string;
+          environment: string;
+          checkRefs: string[];
+          failedCriteria: string[];
+          verifierWroteTrackedSource: boolean;
+          taintedEvidence: string[];
+          sameSessionOverride: boolean;
+        };
+      },
+    ) =>
+      request<{ run_id: string; receipt: Record<string, unknown>; verdict: { task: string; status: string } }>(
+        runPath(runId, '/verdicts'),
+        body,
+        'POST',
+      ),
   };
 }
 

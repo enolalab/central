@@ -21,9 +21,9 @@ export function Button({
 }: ButtonProps) {
   const variantClass =
     variant === 'primary'
-      ? 'bg-[var(--indigo)] text-white border-transparent hover:brightness-110'
+      ? 'bg-[var(--indigo)] text-white border-transparent shadow-xs hover:bg-[var(--indigo-hover)]'
       : variant === 'danger'
-        ? 'bg-[var(--red)] text-white border-transparent hover:brightness-110'
+        ? 'bg-[var(--red)] text-white border-transparent shadow-xs hover:brightness-110'
         : variant === 'ghost'
           ? 'bg-transparent text-[var(--muted)] border-transparent hover:bg-[var(--elevated)] hover:text-[var(--ink)]'
           : 'bg-[var(--surface)] text-[var(--ink)] border-[var(--line-strong)] hover:bg-[var(--elevated)]';
@@ -33,7 +33,7 @@ export function Button({
     <button
       type={type}
       className={cn(
-        'inline-flex items-center justify-center border font-semibold whitespace-nowrap transition cursor-pointer disabled:opacity-50 disabled:cursor-default',
+        'inline-flex items-center justify-center border font-medium whitespace-nowrap transition duration-100 ease-out cursor-pointer disabled:opacity-50 disabled:cursor-default',
         variantClass,
         sizeClass,
         className,
@@ -58,19 +58,19 @@ export function Badge({
 }) {
   const toneClass =
     tone === 'indigo'
-      ? 'bg-[var(--indigo-soft)] text-[var(--indigo-text)]'
+      ? 'border-[var(--indigo-border)] bg-[var(--indigo-soft)] text-[var(--indigo-text)]'
       : tone === 'teal'
-        ? 'bg-[var(--teal-soft)] text-[var(--teal-text)]'
+        ? 'border-[var(--teal-border)] bg-[var(--teal-soft)] text-[var(--teal-text)]'
         : tone === 'amber'
-          ? 'bg-[var(--amber-soft)] text-[var(--amber-text)]'
+          ? 'border-[var(--amber-border)] bg-[var(--amber-soft)] text-[var(--amber-text)]'
           : tone === 'red'
-            ? 'bg-[var(--red-soft)] text-[var(--red-text)]'
-            : 'bg-[var(--elevated)] text-[var(--muted)]';
+            ? 'border-[var(--red-border)] bg-[var(--red-soft)] text-[var(--red-text)]'
+            : 'border-[var(--line)] bg-[var(--elevated)] text-[var(--ink-secondary)]';
   return (
     <span
       title={title}
       className={cn(
-        'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold leading-tight max-w-full break-words',
+        'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-tight tabular-nums max-w-full break-words',
         toneClass,
         className,
       )}
@@ -82,12 +82,14 @@ export function Badge({
 
 export function StatusDot({
   tone,
+  pulse = false,
   className,
   title,
   role,
   'aria-label': ariaLabel,
 }: {
   tone: 'teal' | 'indigo' | 'amber' | 'red' | 'muted';
+  pulse?: boolean;
   className?: string;
   title?: string;
   role?: React.AriaRole;
@@ -108,32 +110,44 @@ export function StatusDot({
       title={title}
       role={role}
       aria-label={ariaLabel}
-      className={cn('inline-block h-2 w-2 shrink-0 rounded-full', color, className)}
+      className={cn(
+        'inline-block h-2 w-2 shrink-0 rounded-full',
+        color,
+        pulse && 'animate-pulse',
+        className,
+      )}
     />
   );
 }
 
 export function Kbd({ children }: { children: React.ReactNode }) {
   return (
-    <kbd className="font-mono-code inline-flex items-center rounded border border-[var(--line-strong)] bg-[var(--elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)]">
+    <kbd className="font-mono-code inline-flex items-center rounded border border-[var(--line-strong)] bg-[var(--elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)] tabular-nums">
       {children}
     </kbd>
   );
 }
 
 export function EmptyState({
+  icon,
   title,
   description,
   action,
 }: {
+  icon?: React.ReactNode;
   title: string;
   description?: string;
   action?: React.ReactNode;
 }) {
   return (
-    <div className="mx-auto flex max-w-sm flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--line-strong)] bg-[var(--surface)] p-6 text-center">
-      <h3 className="text-sm font-semibold text-[var(--ink)]">{title}</h3>
-      {description ? <p className="text-xs text-[var(--muted)]">{description}</p> : null}
+    <div className="mx-auto flex max-w-md flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-[var(--line-strong)] bg-[var(--surface)] p-7 text-center">
+      {icon ? (
+        <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--elevated)] text-[var(--muted)]">
+          {icon}
+        </div>
+      ) : null}
+      <h3 className="text-[14px] font-semibold tracking-tight text-[var(--ink)]">{title}</h3>
+      {description ? <p className="text-[12.5px] leading-relaxed text-[var(--muted)]">{description}</p> : null}
       {action ? <div className="mt-2">{action}</div> : null}
     </div>
   );
@@ -188,7 +202,7 @@ export function DialogFrame({
       <div
         aria-hidden="true"
         onClick={() => onOpenChange(false)}
-        className="fixed inset-0 z-40 bg-[var(--backdrop)] backdrop-blur-[1px]"
+        className="fixed inset-0 z-40 bg-[var(--backdrop)] backdrop-blur-[2px]"
       />
       <div
         ref={contentRef}
@@ -202,9 +216,9 @@ export function DialogFrame({
           widthClass,
         )}
       >
-        <div className="mb-4 flex items-start justify-between gap-3">
+        <div className="mb-4 flex items-start justify-between gap-3 border-b border-[var(--line)] pb-3">
           <div className="min-w-0">
-            <h2 id={titleId} className="text-[15px] font-semibold text-[var(--ink)]">
+            <h2 id={titleId} className="text-[15px] font-semibold tracking-tight text-[var(--ink)]">
               {title}
             </h2>
             {description ? (

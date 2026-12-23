@@ -247,7 +247,7 @@ describe('Navigation shell', () => {
     await userEvent.click(draftBtn);
     expect(screen.getByTestId('activeRunId')).toHaveTextContent('');
     expect(screen.queryByText(/\/ Run #/)).not.toBeInTheDocument();
-    expect(draftBtn.className).toContain('bg-[var(--elevated)]');
+    expect(draftBtn.className).toContain('bg-[var(--elevated-strong)]');
     expect(draftBtn.className).toContain('font-semibold');
 
     // Switch to Beta repo and verify leaderAccess display.
@@ -575,5 +575,66 @@ describe('Navigation shell', () => {
     const badge = within(repoBtn).getByText('2');
     expect(badge.className).toContain('bg-[var(--red-soft)]');
     expect(screen.getByRole('status', { name: 'Đã kết nối' })).toBeInTheDocument();
+  });
+
+  it('collapses and expands Sidebar and filters GlobalAttentionFeed by category', async () => {
+    const run = makeSnapshot('run-filter', '/repos/auth-service', {
+      pending_plan: 'hash-plan-1',
+      inbox: [
+        {
+          key: 'in-1',
+          kind: 'approval',
+          status: 'Pending',
+          preview: 'Approve migration?',
+          preview_hash: 'ph1',
+        },
+      ],
+      tasks: [
+        {
+          task_id: 't-drift',
+          plan_hash: 'p1',
+          kind: 'code',
+          objective: 'Rotate keys',
+          status: 'Running',
+          depends_on: [],
+          data_depends_on: [],
+          verify: { method: 'cmd', criteria: [] },
+          criteria_hash: 'c1',
+          profile_id: null,
+          max_repair_rounds: 2,
+          repair_rounds_used: 0,
+          auto_restarts_used: 2,
+          drift_blocked: true,
+        },
+      ],
+    });
+    setupSeededFetch({ runs: [run] });
+
+    render(
+      <CentralProvider>
+        <Sidebar />
+        <GlobalAttentionFeed />
+      </CentralProvider>,
+    );
+
+    const collapseBtn = screen.getByRole('button', { name: 'Thu gọn thanh bên' });
+    await userEvent.click(collapseBtn);
+    const expandBtn = screen.getByRole('button', { name: 'Mở rộng thanh bên' });
+    expect(expandBtn).toBeInTheDocument();
+    await userEvent.click(expandBtn);
+    expect(screen.getByRole('button', { name: 'Thu gọn thanh bên' })).toBeInTheDocument();
+
+    expect(await screen.findByText('Tất cả (3)')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Inbox (1)' }));
+    expect(screen.getByText('Yêu cầu phê duyệt')).toBeInTheDocument();
+    expect(screen.queryByText('Có kế hoạch chờ duyệt')).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Plan (1)' }));
+    expect(screen.getByText('Có kế hoạch chờ duyệt')).toBeInTheDocument();
+    expect(screen.queryByText('Yêu cầu phê duyệt')).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Drift & Paused (1)' }));
+    expect(screen.getByText(/Rotate keys/i)).toBeInTheDocument();
+    expect(screen.queryByText('Có kế hoạch chờ duyệt')).not.toBeInTheDocument();
   });
 });

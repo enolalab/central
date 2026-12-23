@@ -283,7 +283,7 @@ pub async fn stream_leader_preview(
     }
     let (sender, receiver) = mpsc::channel::<Result<SseEvent, Infallible>>(2);
     tokio::spawn(async move {
-        let mut last = String::new();
+        let mut last = central_application::contracts::LeaderPreviewSnapshot::default();
         loop {
             if sender.is_closed() {
                 return;
@@ -315,9 +315,24 @@ pub async fn stream_leader_preview(
                     instance_epoch: binding.instance_epoch.clone(),
                     thread_id: binding.thread_id.clone(),
                 };
-                let text = state.agent.reply_preview(&session).unwrap_or_default();
-                if text != last {
-                    let data = serde_json::json!({ "text": &text }).to_string();
+                let mut snap = state
+                    .agent
+                    .reply_preview_snapshot(&session)
+                    .unwrap_or_default();
+                snap.text = crate::api::read_models::redact_text(&snap.text);
+                snap.thinking = snap
+                    .thinking
+                    .map(|text| crate::api::read_models::redact_text(&text));
+                for activity in &mut snap.activities {
+                    activity.title = crate::api::read_models::redact_text(&activity.title);
+                }
+                if snap != last {
+                    let data = serde_json::json!({
+                        "text": &snap.text,
+                        "thinking": &snap.thinking,
+                        "activities": &snap.activities,
+                    })
+                    .to_string();
                     if sender
                         .send(Ok(SseEvent::default().event("preview").data(data)))
                         .await
@@ -325,10 +340,10 @@ pub async fn stream_leader_preview(
                     {
                         return;
                     }
-                    last = text;
+                    last = snap;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
         }
     });
     Ok(axum::response::IntoResponse::into_response(

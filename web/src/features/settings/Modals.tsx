@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Folder, FolderGit2 } from 'lucide-react';
+import { ArrowUp, Eye, EyeOff, Folder, FolderGit2 } from 'lucide-react';
 import { ApiError } from '../../api/client';
 import type { FsBrowseResponse, ProviderSettingItem } from '../../api/types';
 import { Badge, Button, DialogFrame } from '../../components/ui';
@@ -21,6 +21,7 @@ async function readTokenFile(file: File): Promise<string> {
 export function ConnectModal() {
   const { modal, setModal, connect } = useCentral();
   const [input, setInput] = useState('');
+  const [showToken, setShowToken] = useState(false);
   const [err, setErr] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -41,6 +42,7 @@ export function ConnectModal() {
       onOpenChange={(open) => {
         if (!open) {
           setInput('');
+          setShowToken(false);
           setErr('');
         }
         setModal(open ? 'connect' : 'none');
@@ -60,6 +62,7 @@ export function ConnectModal() {
             await connect(targetToken);
             if (mountedRef.current && modalRef.current === 'connect') {
               setInput('');
+              setShowToken(false);
               setModal('none');
             }
           } catch (submitErr) {
@@ -75,19 +78,34 @@ export function ConnectModal() {
       >
         <label className="flex flex-col gap-1 text-xs">
           <span className="text-[var(--muted)]">Khoá truy cập</span>
-          <input
-            type="password"
-            autoComplete="off"
-            value={input}
-            onChange={(e) => {
-              setInput(e.target.value);
-              setErr('');
-            }}
-            className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-3 py-2 text-sm"
-          />
+          <div className="flex items-center gap-1.5">
+            <input
+              type={showToken ? 'text' : 'password'}
+              autoComplete="off"
+              value={input}
+              onChange={(e) => {
+                setInput(e.target.value);
+                setErr('');
+              }}
+              className="font-mono-code min-w-0 flex-1 rounded-lg border border-[var(--line-strong)] bg-[var(--bg-dim)] px-3 py-2 text-sm"
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              aria-label={showToken ? 'Ẩn khoá truy cập' : 'Hiện khoá truy cập'}
+              onClick={() => setShowToken((v) => !v)}
+            >
+              {showToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              <span>{showToken ? 'Ẩn' : 'Hiện'}</span>
+            </Button>
+          </div>
         </label>
         <label className="flex flex-col gap-1 text-xs">
           <span className="text-[var(--muted)]">Chọn tệp khoá (daemon.token)</span>
+          <span className="text-[11px] text-[var(--muted)]">
+            Khuyên dùng để tránh copy dính ký tự thừa từ terminal (bấm Ctrl+H nếu không thấy thư mục .central).
+          </span>
           <input
             type="file"
             onChange={async (e) => {
@@ -187,7 +205,7 @@ export function AddRepoModal() {
     >
       <div className="flex flex-col gap-3 text-xs">
         {!connected ? (
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--amber)] bg-[var(--amber-soft)] px-3 py-2 text-[var(--amber-text)]">
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--amber-border)] bg-[var(--amber-soft)] px-3 py-2 text-[var(--amber-text)]">
             <span>
               Chưa kết nối với daemon — bấm Kết nối để duyệt thư mục trên máy, hoặc nhập đường dẫn thủ công.
             </span>
@@ -196,7 +214,7 @@ export function AddRepoModal() {
             </Button>
           </div>
         ) : (
-          <div className="flex flex-col gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2.5">
+          <div className="flex flex-col gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg-dim)] p-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
               {browse?.roots.map((root) => (
                 <button
@@ -335,7 +353,7 @@ export function AddRepoModal() {
                 setErr('');
               }}
               placeholder="/home/ban/Code/project"
-              className="font-mono-code min-w-0 flex-1 rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-3 py-2 text-xs"
+              className="font-mono-code min-w-0 flex-1 rounded-lg border border-[var(--line-strong)] bg-[var(--bg-dim)] px-3 py-2 text-xs"
             />
             <Button type="submit" variant="primary" className="shrink-0">
               Mở repo
@@ -464,7 +482,7 @@ export function AgentSettingsModal() {
     >
       <div className="flex flex-col gap-4 text-xs">
         {!connected || authRequiredErr ? (
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--amber)] bg-[var(--amber-soft)] px-3 py-2 text-[var(--amber-text)]">
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--amber-border)] bg-[var(--amber-soft)] px-3 py-2 text-[var(--amber-text)]">
             <span>
               {!connected
                 ? 'Bạn chưa kết nối với daemon Central. Hãy kết nối bằng khoá trong ~/.central/daemon.token trước khi tạo profile.'
@@ -484,7 +502,7 @@ export function AgentSettingsModal() {
             {profiles.map((p) => (
               <div
                 key={p.profile_id}
-                className="flex items-center justify-between rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5"
+                className="flex items-center justify-between rounded-lg border border-[var(--line)] bg-[var(--bg-dim)] px-3 py-1.5"
               >
                 <span className="font-semibold">{p.name}</span>
                 <div className="flex items-center gap-2">
@@ -502,7 +520,7 @@ export function AgentSettingsModal() {
         </div>
 
         <form
-          className="grid grid-cols-1 gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3 sm:grid-cols-2"
+          className="grid grid-cols-1 gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg-dim)] p-3 sm:grid-cols-2"
           onSubmit={async (e) => {
             e.preventDefault();
             if (submitting || !connected) return;
@@ -634,7 +652,7 @@ export function AgentSettingsModal() {
 
         {providersErr && !authRequiredErr ? <p className="text-[var(--red-text)]">{providersErr}</p> : null}
         {providerNotice ? (
-          <div className="rounded-lg border border-[var(--teal)] bg-[var(--teal-soft)] px-3 py-2 text-[var(--teal-text)]">
+          <div className="rounded-lg border border-[var(--teal-border)] bg-[var(--teal-soft)] px-3 py-2 text-[var(--teal-text)]">
             {providerNotice}
           </div>
         ) : null}
@@ -651,7 +669,7 @@ export function AgentSettingsModal() {
                 return (
                   <div
                     key={item.provider}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg-dim)] px-3 py-1.5"
                   >
                     <div className="flex items-center gap-2">
                       <span className="font-semibold">{item.provider}</span>

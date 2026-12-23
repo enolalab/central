@@ -111,11 +111,80 @@ pub async fn get_run(
         .iter()
         .map(|row| crate::api::read_models::project_event(row.seq, &row.event))
         .collect();
+    let synced_commit = state
+        .workspace
+        .latest_synced_commit(run_id, std::path::Path::new(&snapshot.state.repository))
+        .ok()
+        .flatten();
+    let mut projected_state = project_state(&snapshot.state);
+    if let Some(obj) = projected_state.as_object_mut() {
+        obj.insert("synced_commit".to_string(), serde_json::json!(synced_commit));
+        let needs_seals = snapshot.state.tasks.values().any(|t| {
+            matches!(
+                t.status,
+                central_domain::TaskStatus::AwaitingVerification
+                    | central_domain::TaskStatus::Blocked
+            )
+        });
+        if needs_seals {
+            let all_events = state
+                .store
+                .events(run_id)
+                .await
+                .map_err(app_error_response)?;
+            if let Some(tasks_arr) = obj.get_mut("tasks").and_then(serde_json::Value::as_array_mut)
+            {
+                for task_obj in tasks_arr {
+                    let status = task_obj.get("status").and_then(serde_json::Value::as_str);
+                    if !matches!(status, Some("AwaitingVerification" | "Blocked")) {
+                        continue;
+                    }
+                    let Some(raw_task_id) =
+                        task_obj.get("task_id").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let Ok(task_id) = raw_task_id.parse::<central_domain::TaskId>() else {
+                        continue;
+                    };
+                    let Some((input_hash, candidate_hash, criteria_hash)) =
+                        central_application::validity::latest_task_seal_from_events(
+                            all_events.clone(),
+                            task_id,
+                        )
+                    else {
+                        continue;
+                    };
+                    let attempt_id = snapshot
+                        .state
+                        .attempts
+                        .values()
+                        .filter(|a| {
+                            a.task_id == task_id
+                                && a.status == central_domain::AttemptStatus::Completed
+                        })
+                        .max_by_key(|a| a.created_at)
+                        .map(|a| a.id.to_string());
+                    if let (Some(attempt_id), Some(map)) = (attempt_id, task_obj.as_object_mut()) {
+                        map.insert(
+                            "sealed_candidate".to_string(),
+                            serde_json::json!({
+                                "attempt_id": attempt_id,
+                                "input_hash": input_hash.to_string(),
+                                "candidate_hash": candidate_hash.to_string(),
+                                "criteria_hash": criteria_hash.to_string(),
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+    }
     Ok(Json(serde_json::json!({
         "instance_epoch": state.instance_epoch,
         "revision": snapshot.state.revision.0,
         "last_seq": snapshot.last_seq,
-        "state": project_state(&snapshot.state),
+        "state": projected_state,
         "events": events,
         "events_truncated": tail_start > 0,
         "events_omitted": tail_start,

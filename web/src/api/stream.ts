@@ -1,8 +1,10 @@
+import type { LeaderActivityView, LeaderPreviewState } from './types';
+
 export async function streamLeaderPreview(
   runId: string,
   attemptId: string,
   token: string,
-  onChunk: (text: string) => void,
+  onChunk: (text: string, state: LeaderPreviewState) => void,
   signal: AbortSignal,
 ): Promise<void> {
   if (signal.aborted) return;
@@ -27,6 +29,8 @@ export async function streamLeaderPreview(
   const decoder = new TextDecoder();
   let buffer = '';
   let accumulated = '';
+  let thinking = '';
+  let activities: LeaderActivityView[] = [];
   try {
     while (!signal.aborted) {
       const { value, done } = await reader.read();
@@ -50,13 +54,34 @@ export async function streamLeaderPreview(
         if (eventName !== 'preview' || !dataLines.length) continue;
         const raw = dataLines.join('\n');
         try {
-          const parsed = JSON.parse(raw) as { text?: string; delta?: string; done?: boolean };
+          const parsed = JSON.parse(raw) as {
+            text?: string;
+            delta?: string;
+            thinking?: string | null;
+            activities?: LeaderActivityView[];
+            done?: boolean;
+          };
+          let changed = false;
           if (typeof parsed.text === 'string') {
             accumulated = parsed.text;
-            onChunk(accumulated);
+            changed = true;
           } else if (typeof parsed.delta === 'string') {
             accumulated += parsed.delta;
-            onChunk(accumulated);
+            changed = true;
+          }
+          if (typeof parsed.thinking === 'string') {
+            thinking = parsed.thinking;
+            changed = true;
+          } else if (parsed.thinking === null && thinking !== '') {
+            thinking = '';
+            changed = true;
+          }
+          if (Array.isArray(parsed.activities)) {
+            activities = parsed.activities;
+            changed = true;
+          }
+          if (changed) {
+            onChunk(accumulated, { text: accumulated, thinking, activities });
           }
           if (parsed.done) return;
         } catch {

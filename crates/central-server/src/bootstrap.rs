@@ -484,6 +484,15 @@ impl AgentGateway for RouterGateway {
         self.route(&session.provider).ok()?.reply_preview(session)
     }
 
+    fn reply_preview_snapshot(
+        &self,
+        session: &SessionRef,
+    ) -> Option<central_application::contracts::LeaderPreviewSnapshot> {
+        self.route(&session.provider)
+            .ok()?
+            .reply_preview_snapshot(session)
+    }
+
     async fn observe(
         &self,
         session: &central_application::contracts::SessionRef,

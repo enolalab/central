@@ -335,6 +335,10 @@ pub enum Command {
     CompleteLeaderDiscussion {
         attempt: AttemptId,
         reply: Option<String>,
+        #[serde(default)]
+        thinking: Option<String>,
+        #[serde(default)]
+        activities: Vec<crate::LeaderActivity>,
         proposal: Option<PlanDocumentV1>,
         #[serde(default)]
         committed_proposal: Option<PlanHash>,

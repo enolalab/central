@@ -642,12 +642,17 @@ impl Dispatcher {
         if discussion {
             self.agent.enable_reply_preview(&session);
         }
+        let wire_input = if !discussion && !is_leader_review {
+            build_worker_wire_input(&state, &task, attempt_id, &input, supports_mcp)
+        } else {
+            input.clone()
+        };
         let turn = self
             .agent
             .send(SendTurn {
                 session: session.clone(),
                 attempt_id,
-                input,
+                input: wire_input,
                 output_schema: None,
                 command_id: self.ids.next_command_id(),
             })
@@ -1323,4 +1328,128 @@ impl Dispatcher {
             Err(_) => Ok(WorktreeSite::Defer),
         }
     }
+}
+
+fn build_worker_wire_input(
+    state: &RunState,
+    task: &Task,
+    attempt_id: AttemptId,
+    raw_input: &str,
+    supports_mcp: bool,
+) -> String {
+    let input_hash = crate::artifacts::content_hash(raw_input.as_bytes());
+    let plan_task = state
+        .active_plan
+        .as_ref()
+        .and_then(|hash| state.plans.get(hash))
+        .and_then(|rev| rev.document.tasks.iter().find(|t| t.id == task.id));
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "You are a Central Worker executing one scoped task.\n\
+         Task ID: {task_id}\n\
+         Attempt ID: {attempt_id}\n\
+         Input Hash: {input_hash}\n\
+         Kind: {kind:?}\n\
+         Objective: {objective}\n",
+        task_id = task.id,
+        kind = task.kind,
+        objective = task.objective,
+    ));
+
+    if let Some(pt) = plan_task {
+        if !pt.scope.is_empty() {
+            out.push_str(&format!("Allowed scope: {}\n", pt.scope.join(", ")));
+        }
+        if !pt.out_of_scope.is_empty() {
+            out.push_str(&format!("Out of scope (do NOT modify): {}\n", pt.out_of_scope.join(", ")));
+        }
+        if !pt.outputs.is_empty() {
+            out.push_str(&format!("Expected outputs: {}\n", pt.outputs.join(", ")));
+        }
+    }
+
+    if !task.verify.method.trim().is_empty() || !task.verify.criteria.is_empty() {
+        out.push_str(&format!("\nVerification method: {}\n", task.verify.method));
+        if !task.verify.criteria.is_empty() {
+            out.push_str("Verification criteria:\n");
+            for (idx, criterion) in task.verify.criteria.iter().enumerate() {
+                out.push_str(&format!("{}. {criterion}\n", idx + 1));
+            }
+        }
+    }
+
+    // Inject latest assistant replies from completed predecessor tasks so
+    // dependent tasks (e.g. synthesis/implementation) receive actual findings.
+    let mut predecessors: Vec<TaskId> = Vec::new();
+    for dep in task.depends_on.iter().chain(task.data_depends_on.iter()) {
+        if !predecessors.contains(dep) {
+            predecessors.push(*dep);
+        }
+    }
+    if !predecessors.is_empty() {
+        let mut total_bytes = 0usize;
+        const PER_PREDECESSOR_MAX: usize = 8 * 1024;
+        const TOTAL_PREDECESSOR_MAX: usize = 24 * 1024;
+        let mut pred_section = String::new();
+        for pred_id in predecessors {
+            if total_bytes >= TOTAL_PREDECESSOR_MAX {
+                break;
+            }
+            let latest_attempt = state
+                .attempts
+                .values()
+                .filter(|a| a.task_id == pred_id && a.status == AttemptStatus::Completed)
+                .max_by_key(|a| a.created_at);
+            let Some(pred_attempt) = latest_attempt else {
+                continue;
+            };
+            let reply_text = state
+                .observations
+                .iter()
+                .rev()
+                .filter(|o| o.attempt_id == pred_attempt.id)
+                .find_map(|o| o.assistant_reply());
+            if let Some(reply) = reply_text {
+                let remaining = TOTAL_PREDECESSOR_MAX.saturating_sub(total_bytes);
+                let cap = PER_PREDECESSOR_MAX.min(remaining);
+                let end = reply.floor_char_boundary(reply.len().min(cap));
+                if end > 0 {
+                    let obj = state
+                        .tasks
+                        .get(&pred_id)
+                        .map(|t| t.objective.as_str())
+                        .unwrap_or("");
+                    pred_section.push_str(&format!(
+                        "\n### Predecessor Task {pred_id} ({obj})\n{}\n",
+                        &reply[..end]
+                    ));
+                    total_bytes += end;
+                }
+            }
+        }
+        if !pred_section.is_empty() {
+            out.push_str("\n## Completed Predecessor Findings");
+            out.push_str(&pred_section);
+        }
+    }
+
+    if supports_mcp {
+        out.push_str(&format!(
+            "\n## Reporting Your Result\n\
+             When finished, call the `central_report_result` MCP tool with:\n\
+             {{\n\
+               \"version\": 1,\n\
+               \"attemptId\": \"{attempt_id}\",\n\
+               \"inputHash\": \"{input_hash}\",\n\
+               \"candidatePath\": \"<relative output path or assistant-reply.md>\",\n\
+               \"candidateHash\": \"<sha256 hex of your output>\",\n\
+               \"evidencePaths\": [],\n\
+               \"summary\": \"<concise summary of findings or changes>\"\n\
+             }}\n\
+             Then conclude your turn with a clear summary of your work.\n"
+        ));
+    }
+
+    out
 }

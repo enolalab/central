@@ -56,8 +56,8 @@ function PolicyForm() {
   if (!state) return null;
 
   return (
-    <div className="flex flex-col gap-2.5 border-t border-[var(--line)] pt-3">
-      <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--muted)]">
+    <div className="flex flex-col gap-2.5 border-t border-[var(--line)] pt-3.5">
+      <div className="text-[10.5px] font-bold uppercase tracking-wider text-[var(--muted)]">
         Chính sách Drift cho run này
       </div>
       <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
@@ -86,7 +86,7 @@ function PolicyForm() {
             setSavedMsg('');
             setLocalErr('');
           }}
-          className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+          className="font-mono-code tabular-nums rounded-lg border border-[var(--line-strong)] bg-[var(--bg-dim)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
         />
       </label>
       <Button
@@ -161,21 +161,23 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
     const issues = collectDriftIssues(state);
     const checkKey = `drift-check:${state.run_id}`;
     return (
-      <div className="flex flex-col gap-3">
-        <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3 text-xs">
+      <div className="flex flex-col gap-3.5">
+        <div className="rounded-lg border border-[var(--line)] bg-[var(--bg-dim)] p-3 text-xs">
           <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
             Trạng thái mã nguồn (world_state)
           </div>
           {world ? (
-            <dl className="grid grid-cols-[88px_1fr] gap-y-1">
+            <dl className="grid grid-cols-[88px_1fr] gap-y-1.5">
               <dt className="text-[var(--muted)]">Revision</dt>
-              <dd className="font-mono-code">{world.revision}</dd>
+              <dd className="font-mono-code tabular-nums text-[var(--ink)]">{world.revision}</dd>
               <dt className="text-[var(--muted)]">Nguồn</dt>
-              <dd className="font-mono-code">{world.source_kind}</dd>
+              <dd className="font-mono-code text-[var(--ink)]">{world.source_kind}</dd>
               <dt className="text-[var(--muted)]">HEAD</dt>
-              <dd className="font-mono-code">{shortSha(world.head_ref)}</dd>
+              <dd className="font-mono-code tabular-nums text-[var(--teal-text)]">{shortSha(world.head_ref)}</dd>
               <dt className="text-[var(--muted)]">Dirty</dt>
-              <dd className="font-mono-code">{shortSha(world.dirty_fingerprint)}</dd>
+              <dd className="font-mono-code tabular-nums text-[var(--ink-secondary)]">
+                {shortSha(world.dirty_fingerprint)}
+              </dd>
             </dl>
           ) : (
             <p className="text-[var(--muted)]">Chưa ghi nhận world_state cho run này.</p>
@@ -207,19 +209,23 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
         </div>
 
         <div className="flex flex-col gap-2">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--muted)]">
+          <div className="text-[10.5px] font-bold uppercase tracking-wider text-[var(--muted)] tabular-nums">
             Mục cần xử lý ({issues.length})
           </div>
           {!issues.length ? (
-            <p className="text-xs text-[var(--muted)]">Không có lượt chạy hay kết quả nào bị drift.</p>
+            <p className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg-dim)] p-3 text-xs text-[var(--muted)]">
+              Không có lượt chạy hay kết quả nào bị drift.
+            </p>
           ) : (
             issues.map((item) => (
               <div
                 key={driftIssueKey(item)}
-                className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2.5"
+                className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg-dim)] p-2.5"
               >
                 <div className="min-w-0">
-                  <div className="truncate text-xs font-semibold">{item.task?.objective ?? item.label}</div>
+                  <div className="truncate text-xs font-semibold text-[var(--ink)]">
+                    {item.task?.objective ?? item.label}
+                  </div>
                   <div className="text-[11px] text-[var(--muted)]">{item.label}</div>
                 </div>
                 <Button size="sm" onClick={() => openInspector({ kind: 'drift', issue: item })}>
@@ -277,36 +283,40 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
   };
 
   return (
-    <div className="flex flex-col gap-3 text-xs">
+    <div className="flex flex-col gap-3.5 text-xs">
       <div>
         <Badge tone="red">{spec.title}</Badge>
-        {issue.task?.objective ? <h3 className="mt-2 text-sm font-semibold">{issue.task.objective}</h3> : null}
+        {issue.task?.objective ? (
+          <h3 className="mt-2 text-[14px] font-semibold tracking-tight text-[var(--ink)]">{issue.task.objective}</h3>
+        ) : null}
       </div>
 
       {banner ? (
         <div
           className={cn(
-            'rounded-lg border px-2.5 py-1.5 font-semibold',
+            'rounded-lg border px-3 py-2 font-semibold tabular-nums',
             banner.blocked
               ? 'border-[var(--red-border)] bg-[var(--red-soft)] text-[var(--red-text)]'
-              : 'border-[var(--amber)] bg-[var(--amber-soft)] text-[var(--amber-text)]',
+              : 'border-[var(--amber-border)] bg-[var(--amber-soft)] text-[var(--amber-text)]',
           )}
         >
           {banner.text}
         </div>
       ) : null}
 
-      <dl className="grid grid-cols-[100px_1fr] gap-y-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3">
+      <dl className="grid grid-cols-[100px_1fr] gap-y-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg-dim)] p-3">
         <dt className="text-[var(--muted)]">Nguồn drift</dt>
-        <dd className="font-mono-code">{issue.candidate?.drift_source ?? issue.attempt?.drift_source ?? '—'}</dd>
+        <dd className="font-mono-code text-[var(--ink)]">
+          {issue.candidate?.drift_source ?? issue.attempt?.drift_source ?? '—'}
+        </dd>
         {spec.headRef ? (
           <>
             <dt className="text-[var(--muted)]">HEAD mới</dt>
-            <dd className="font-mono-code text-[var(--teal-text)]">{spec.headRef}</dd>
+            <dd className="font-mono-code tabular-nums text-[var(--teal-text)]">{spec.headRef}</dd>
           </>
         ) : null}
         <dt className="text-[var(--muted)]">World</dt>
-        <dd className="font-mono-code">
+        <dd className="font-mono-code tabular-nums text-[var(--ink)]">
           {issue.candidate?.base_world_revision ?? issue.attempt?.base_world_revision ?? '—'} →{' '}
           {issue.candidate?.detected_at_world_revision ??
             (issue.attempt ? driftDetectedWorld(issue.attempt, state) : '—')}
@@ -314,19 +324,21 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
         {issue.candidate ? (
           <>
             <dt className="text-[var(--muted)]">Probe</dt>
-            <dd className="font-mono-code">{issue.candidate.probe_status}</dd>
+            <dd className="font-mono-code text-[var(--ink)]">{issue.candidate.probe_status}</dd>
           </>
         ) : null}
       </dl>
 
       {driftedPaths.length > 0 ? (
         <div>
-          <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
-            Đường dẫn bị thay đổi
+          <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
+            Đường dẫn bị thay đổi ({driftedPaths.length})
           </div>
-          <ul className="font-mono-code flex flex-col gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2.5 text-[11px]">
+          <ul className="font-mono-code flex flex-col gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg-dim)] p-2.5 text-[11px] text-[var(--ink-secondary)]">
             {driftedPaths.map((p) => (
-              <li key={p}>{p}</li>
+              <li key={p} className="break-all">
+                {p}
+              </li>
             ))}
           </ul>
         </div>
@@ -334,12 +346,14 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
 
       {conflictPaths.length > 0 ? (
         <div>
-          <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--red-text)]">
-            Đường dẫn xung đột
+          <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[var(--red-text)]">
+            Đường dẫn xung đột ({conflictPaths.length})
           </div>
           <ul className="font-mono-code flex flex-col gap-1 rounded-lg border border-[var(--red-border)] bg-[var(--red-soft)] p-2.5 text-[11px] text-[var(--red-text)]">
             {conflictPaths.map((p) => (
-              <li key={p}>{p}</li>
+              <li key={p} className="break-all">
+                {p}
+              </li>
             ))}
           </ul>
         </div>
@@ -362,7 +376,7 @@ export function DriftInspector({ issue }: { issue?: DriftIssue }) {
         </Button>
       </div>
       {reverifyNotice ? (
-        <p className="rounded-lg border border-[var(--amber)] bg-[var(--amber-soft)] px-2.5 py-1.5 text-xs text-[var(--amber-text)]">
+        <p className="rounded-lg border border-[var(--amber-border)] bg-[var(--amber-soft)] px-3 py-2 text-xs text-[var(--amber-text)]">
           {reverifyNotice}
         </p>
       ) : null}

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Settings } from 'lucide-react';
 import { Button } from '../../components/ui';
 import { useCentral } from '../../state/store';
 
@@ -11,6 +12,7 @@ export function RepoDefaultsInspector() {
     activeRun,
     client,
     setRepoDefaults,
+    setModal,
     runAction,
     isPending,
     errors,
@@ -65,8 +67,8 @@ export function RepoDefaultsInspector() {
     selectedWorkerProfile?.capability?.status === 'unsupported';
 
   return (
-    <div className="flex flex-col gap-3 text-xs">
-      <div className="font-mono-code break-all rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2.5 text-[11px] text-[var(--muted)]">
+    <div className="flex flex-col gap-3.5 text-xs">
+      <div className="font-mono-code break-all rounded-lg border border-[var(--line)] bg-[var(--bg-dim)] p-2.5 text-[11px] text-[var(--ink-secondary)]">
         {selectedRepo}
       </div>
       {access ? (
@@ -78,7 +80,7 @@ export function RepoDefaultsInspector() {
         </p>
       ) : null}
 
-      <label className="flex flex-col gap-1">
+      <label className="flex flex-col gap-1.5">
         <span className="text-[var(--muted)]">Leader mặc định cho repo này</span>
         <select
           value={leaderId}
@@ -87,7 +89,7 @@ export function RepoDefaultsInspector() {
             setDirty(true);
             setSaved('');
           }}
-          className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 py-1.5"
+          className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg-dim)] px-2.5 py-2 text-[var(--ink)]"
         >
           <option value="">-- Chưa chọn --</option>
           {profiles.map((p) => (
@@ -98,7 +100,7 @@ export function RepoDefaultsInspector() {
         </select>
       </label>
 
-      <label className="flex flex-col gap-1">
+      <label className="flex flex-col gap-1.5">
         <span className="text-[var(--muted)]">Worker mặc định cho repo này</span>
         <select
           value={workerId}
@@ -107,7 +109,7 @@ export function RepoDefaultsInspector() {
             setDirty(true);
             setSaved('');
           }}
-          className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 py-1.5"
+          className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg-dim)] px-2.5 py-2 text-[var(--ink)]"
         >
           <option value="">-- Chưa chọn --</option>
           {profiles.map((p) => (
@@ -119,9 +121,15 @@ export function RepoDefaultsInspector() {
       </label>
 
       {hasUnsupportedProfile ? (
-        <p className="rounded-lg border border-[var(--amber)] bg-[var(--amber-soft)] px-2.5 py-1.5 text-[var(--amber-text)]">
-          Harness của profile đang chọn chưa được kích hoạt trên daemon (mở Cài đặt Agent → Harnesses trên daemon để kích hoạt và khởi động lại daemon).
-        </p>
+        <div className="flex flex-col gap-2 rounded-lg border border-[var(--amber-border)] bg-[var(--amber-soft)] p-3 text-[var(--amber-text)]">
+          <p>
+            Harness của profile đang chọn chưa được kích hoạt trên daemon (mở Cài đặt Agent → Harnesses trên daemon để
+            kích hoạt và khởi động lại daemon).
+          </p>
+          <Button size="sm" variant="secondary" onClick={() => setModal('agent-settings')}>
+            <Settings className="h-3.5 w-3.5" /> Mở Cài đặt Agent
+          </Button>
+        </div>
       ) : null}
 
       <Button

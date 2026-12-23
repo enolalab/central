@@ -556,19 +556,29 @@ impl Scheduler {
                             None,
                             Some("Leader đã kết thúc lượt nhưng chưa gửi phản hồi. Bạn có thể gửi lại.".into()),
                         ),
-                        Err(error) => (assistant_reply, None, Some(error.to_string())),
+                        Err(error) => (assistant_reply.clone(), None, Some(error.to_string())),
                     };
                     if let (Some(committed_hash), Some(doc)) = (&committed_proposal, &proposal) {
                         if central_domain::plan_hash(doc) == *committed_hash {
                             proposal = None;
                         }
                     }
+                    let preview_snapshot = self.agent.reply_preview_snapshot(&session);
+                    let thinking = preview_snapshot
+                        .as_ref()
+                        .and_then(|snap| snap.thinking.clone())
+                        .filter(|text| !text.trim().is_empty());
+                    let activities = preview_snapshot
+                        .map(|snap| snap.activities)
+                        .unwrap_or_default();
                     let envelope = CommandEnvelope {
                         id: self.ids.next_command_id(),
                         expected_revision: None,
                         command: Command::CompleteLeaderDiscussion {
                             attempt: attempt.id,
                             reply: reply.clone(),
+                            thinking: thinking.clone(),
+                            activities: activities.clone(),
                             proposal,
                             committed_proposal: committed_proposal.clone(),
                             error,
@@ -586,6 +596,8 @@ impl Scheduler {
                                     command: Command::CompleteLeaderDiscussion {
                                         attempt: attempt.id,
                                         reply,
+                                        thinking,
+                                        activities,
                                         proposal: None,
                                         committed_proposal,
                                         error: Some(error),
@@ -593,6 +605,74 @@ impl Scheduler {
                                 },
                             )
                             .await;
+                    }
+                }
+            }
+            if (terminal || failed) && !discussion && !state.leader_attempts.contains(&attempt.id) {
+                if let Ok(Some(fresh)) = self.store.load(run_id).await {
+                    let still_running = fresh
+                        .attempts
+                        .get(&attempt.id)
+                        .is_some_and(|a| a.status == AttemptStatus::Running);
+                    if still_running {
+                        if failed {
+                            let _ = runtime
+                                .execute(
+                                    self.actor.clone(),
+                                    CommandEnvelope {
+                                        id: self.ids.next_command_id(),
+                                        expected_revision: None,
+                                        command: Command::AttemptFailed {
+                                            attempt: attempt.id,
+                                        },
+                                    },
+                                )
+                                .await;
+                        } else if terminal {
+                            let raw_input = fresh
+                                .attempt_inputs
+                                .get(&attempt.id)
+                                .map(String::as_bytes)
+                                .unwrap_or_default();
+                            let input_hash = crate::artifacts::content_hash(raw_input);
+                            let summary = match assistant_reply.as_deref().map(str::trim) {
+                                Some(text) if !text.is_empty() => {
+                                    let max_bytes = 16 * 1024;
+                                    let end = text.floor_char_boundary(text.len().min(max_bytes));
+                                    text[..end].to_owned()
+                                }
+                                _ => "Worker completed turn.".to_string(),
+                            };
+                            let candidate_hash = crate::artifacts::content_hash(summary.as_bytes());
+                            let report = crate::handover::WorkerResultV1 {
+                                version: crate::handover::WORKER_RESULT_VERSION,
+                                attempt_id: attempt.id,
+                                input_hash,
+                                candidate_path: "assistant-reply.md".to_string(),
+                                candidate_hash,
+                                evidence_paths: Vec::new(),
+                                summary,
+                            };
+                            let worker_actor = Actor {
+                                id: self.actor.id,
+                                kind: central_domain::ActorKind::Worker,
+                            };
+                            if let Err(error) = crate::validity::commit_worker_result_fenced(
+                                &runtime,
+                                self.world_observer.as_deref(),
+                                self.workspace.as_deref(),
+                                worker_actor,
+                                attempt.id,
+                                report,
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "central-server: auto-seal worker attempt {} failed: {error}",
+                                    attempt.id
+                                );
+                            }
+                        }
                     }
                 }
             }

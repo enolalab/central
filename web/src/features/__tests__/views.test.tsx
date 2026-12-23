@@ -636,4 +636,283 @@ describe('Center phase views', () => {
     });
     expect(postedBodies[0]).toMatchObject({ intent: 'discuss' });
   });
+
+  it('shows Resume banner in LeaderChat when run is AwaitingResume and sends Resume command', async () => {
+    const snap = makeSnapshot({ control: 'AwaitingResume' });
+    const commandBodies: unknown[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/meta') return jsonResponse({ api: 'v1', version: '1', instance_epoch: 'ep-1' });
+      if (url === '/v1/profiles') return jsonResponse({ items: [] });
+      if (url === '/app/models') return jsonResponse({ items: [] });
+      if (url.startsWith('/v1/runs?')) return jsonResponse({ items: [{ run_id: 'run-1' }], next_cursor: null });
+      if (url === '/v1/runs/run-1') return jsonResponse(snap);
+      if (url.startsWith('/v1/commands')) {
+        commandBodies.push(init?.body ? JSON.parse(String(init.body)) : null);
+        return jsonResponse({ run_id: 'run-1', revision: 2, result: 'ok' });
+      }
+      if (url.includes('/chat')) return jsonResponse({ items: [] });
+      if (url.includes('/leader-workspace-access')) return jsonResponse({ readable: true });
+      if (url.includes('/artifacts')) return jsonResponse({ items: [] });
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    sessionStorage.setItem('central.session.token.v1', 'tok-123');
+
+    render(
+      <CentralProvider>
+        <LeaderChat />
+      </CentralProvider>,
+    );
+
+    expect(await screen.findByText(/Run đang tạm dừng/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Tiếp tục run' }));
+    await waitFor(() => {
+      expect(commandBodies).toHaveLength(1);
+    });
+    expect(commandBodies[0]).toMatchObject({ command: 'Resume' });
+  });
+
+  it('keeps turn thinking and tool activities collapsed by default and expands on click', async () => {
+    const snap = makeSnapshot({
+      leader_discussion: [
+        {
+          attempt_id: 'lead-think-1',
+          intent: 'discuss',
+          user: 'Review auth flow',
+          reply: 'Auth looks solid.',
+          thinking: 'Checked token validation and origin allowlist.',
+          activities: [
+            { id: 'tc-1', title: 'read_file auth.rs', kind: 'read', status: 'completed' },
+          ],
+          proposal: null,
+          error: null,
+          status: 'Completed',
+        },
+      ],
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/v1/meta') return jsonResponse({ api: 'v1', version: '1', instance_epoch: 'ep-1' });
+      if (url === '/v1/profiles') return jsonResponse({ items: [] });
+      if (url === '/app/models') return jsonResponse({ items: [] });
+      if (url.startsWith('/v1/runs?')) return jsonResponse({ items: [{ run_id: 'run-1' }], next_cursor: null });
+      if (url === '/v1/runs/run-1') return jsonResponse(snap);
+      if (url.includes('/chat')) return jsonResponse({ items: [] });
+      if (url.includes('/leader-workspace-access')) return jsonResponse({ readable: true });
+      if (url.includes('/artifacts')) return jsonResponse({ items: [] });
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    sessionStorage.setItem('central.session.token.v1', 'tok-123');
+
+    render(
+      <CentralProvider>
+        <LeaderChat />
+      </CentralProvider>,
+    );
+
+    expect(await screen.findByText('Auth looks solid.')).toBeInTheDocument();
+    const toggleBtn = screen.getByRole('button', { name: /Suy luận \(Thinking\) · 1 bước/i });
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText(/Checked token validation/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('read_file auth.rs')).not.toBeInTheDocument();
+
+    await userEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText(/Checked token validation/i)).toBeInTheDocument();
+    expect(screen.getByText('read_file auth.rs')).toBeInTheDocument();
+  });
+
+  it('auto-syncs HEAD on ApprovePlan and shows sync banner for unsynced queued workers', async () => {
+    const syncBodies: Array<{ url: string; body: unknown }> = [];
+    const snap = makeSnapshot({
+      control: 'Running',
+      pending_plan: 'plan-hash-sync',
+      synced_commit: null,
+      world_state: {
+        revision: 1,
+        source_kind: 'scan_loop',
+        head_ref: '10560673a9a2da1f5150d24786c265f1aa0993ba',
+        dirty_fingerprint: 'clean',
+        observed_at: 1,
+      },
+      worker_profile: 'w-1',
+      tasks: [
+        {
+          task_id: 't-q',
+          plan_hash: 'plan-hash-sync',
+          kind: 'assessment',
+          objective: 'Analyze repo',
+          status: 'Running',
+          depends_on: [],
+          data_depends_on: [],
+          verify: { method: 'cmd', criteria: [] },
+          criteria_hash: 'c1',
+          profile_id: null,
+          max_repair_rounds: 1,
+          repair_rounds_used: 0,
+          auto_restarts_used: 0,
+          drift_blocked: false,
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-q',
+          task_id: 't-q',
+          plan_hash: 'plan-hash-sync',
+          status: 'Queued',
+          profile_id: null,
+          created_at: 1,
+          session: null,
+          validity: 'valid',
+          drift_reason: null,
+          drift_source: null,
+          drifted_paths: [],
+          base_world_revision: null,
+          detected_at_world_revision: null,
+          auto_cancel_requested: false,
+          recommended_action: 'none',
+          predecessor: null,
+        },
+      ],
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/meta') return jsonResponse({ api: 'v1', version: '1', instance_epoch: 'ep-1' });
+      if (url === '/v1/profiles') return jsonResponse({ items: [] });
+      if (url === '/app/models') return jsonResponse({ items: [] });
+      if (url.startsWith('/v1/runs?')) return jsonResponse({ items: [{ run_id: 'run-1' }], next_cursor: null });
+      if (url === '/v1/runs/run-1') return jsonResponse(snap);
+      if (url.endsWith('/sync')) {
+        syncBodies.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+        return jsonResponse({ status: 'queued' });
+      }
+      if (url.startsWith('/v1/commands')) return jsonResponse({ run_id: 'run-1', revision: 2, result: 'ok' });
+      if (url.includes('/chat')) return jsonResponse({ items: [] });
+      if (url.includes('/leader-workspace-access')) return jsonResponse({ readable: true });
+      if (url.includes('/artifacts')) return jsonResponse({ items: [] });
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    sessionStorage.setItem('central.session.token.v1', 'tok-123');
+
+    render(
+      <CentralProvider>
+        <LeaderChat />
+        <TasksWorkersView />
+      </CentralProvider>,
+    );
+
+    const syncBtn = await screen.findByRole('button', { name: 'Đồng bộ HEAD & chạy ngay' });
+    expect(screen.getByText(/1 worker đang xếp hàng chờ đồng bộ commit nền/i)).toBeInTheDocument();
+    await userEvent.click(syncBtn);
+    await waitFor(() => {
+      expect(syncBodies).toHaveLength(1);
+    });
+    expect(syncBodies[0]).toEqual({
+      url: '/v1/runs/run-1/sync',
+      body: { commit: '10560673a9a2da1f5150d24786c265f1aa0993ba', repository: '/repo/central' },
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Duyệt và chạy' }));
+    await waitFor(() => {
+      expect(syncBodies).toHaveLength(2);
+    });
+  });
+
+  it('submits pass verdict for AwaitingVerification task with sealed_candidate', async () => {
+    const verdictBodies: Array<{ url: string; body: unknown }> = [];
+    const snap = makeSnapshot({
+      control: 'Running',
+      tasks: [
+        {
+          task_id: 't-verify',
+          plan_hash: 'p1',
+          kind: 'assessment',
+          objective: 'Survey IAM specs',
+          status: 'AwaitingVerification',
+          depends_on: [],
+          data_depends_on: [],
+          verify: { method: 'review', criteria: ['Cites source files'] },
+          criteria_hash: 'crit-1',
+          profile_id: null,
+          max_repair_rounds: 1,
+          repair_rounds_used: 0,
+          auto_restarts_used: 0,
+          drift_blocked: false,
+          sealed_candidate: {
+            attempt_id: 'att-v1',
+            input_hash: 'in-hash',
+            candidate_hash: 'cand-hash',
+            criteria_hash: 'crit-1',
+          },
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-v1',
+          task_id: 't-verify',
+          plan_hash: 'p1',
+          status: 'Completed',
+          profile_id: null,
+          created_at: 1,
+          session: null,
+          validity: 'valid',
+          drift_reason: null,
+          drift_source: null,
+          drifted_paths: [],
+          base_world_revision: null,
+          detected_at_world_revision: null,
+          auto_cancel_requested: false,
+          recommended_action: 'none',
+          predecessor: null,
+        },
+      ],
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/meta') return jsonResponse({ api: 'v1', version: '1', instance_epoch: 'ep-1' });
+      if (url === '/v1/profiles') return jsonResponse({ items: [] });
+      if (url === '/app/models') return jsonResponse({ items: [] });
+      if (url.startsWith('/v1/runs?')) return jsonResponse({ items: [{ run_id: 'run-1' }], next_cursor: null });
+      if (url === '/v1/runs/run-1') return jsonResponse(snap);
+      if (url.endsWith('/verdicts')) {
+        verdictBodies.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+        return jsonResponse({ run_id: 'run-1', receipt: {}, verdict: { task: 't-verify', status: 'Succeeded' } });
+      }
+      if (url.includes('/chat')) return jsonResponse({ items: [] });
+      if (url.includes('/leader-workspace-access')) return jsonResponse({ readable: true });
+      if (url.includes('/artifacts')) return jsonResponse({ items: [] });
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    sessionStorage.setItem('central.session.token.v1', 'tok-123');
+
+    render(
+      <CentralProvider>
+        <TasksWorkersView />
+      </CentralProvider>,
+    );
+
+    const passBtn = await screen.findByRole('button', { name: /Đạt \(Pass\)/i });
+    await userEvent.click(passBtn);
+    await waitFor(() => {
+      expect(verdictBodies).toHaveLength(1);
+    });
+    expect(verdictBodies[0]).toMatchObject({
+      url: '/v1/runs/run-1/verdicts',
+      body: {
+        task: 't-verify',
+        attempt: 'att-v1',
+        verdict: {
+          version: 1,
+          subjectHash: 'cand-hash',
+          criteriaHash: 'crit-1',
+          outcome: 'pass',
+          evidenceIds: ['in-hash', 'cand-hash'],
+        },
+      },
+    });
+  });
 });

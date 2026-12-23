@@ -22,6 +22,18 @@ pub trait AgentGateway: Send + Sync {
     fn reply_preview(&self, _session: &SessionRef) -> Option<String> {
         None
     }
+    /// Full passive snapshot of a leader turn (text, thinking, tool activities).
+    fn reply_preview_snapshot(
+        &self,
+        session: &SessionRef,
+    ) -> Option<crate::contracts::LeaderPreviewSnapshot> {
+        self.reply_preview(session)
+            .map(|text| crate::contracts::LeaderPreviewSnapshot {
+                text,
+                thinking: None,
+                activities: Vec::new(),
+            })
+    }
     async fn answer(&self, answer: ExternalAnswer) -> Result<(), DispatchError>;
     async fn cancel(&self, target: &ExecutionRef) -> Result<CancelObservation, AppError>;
     async fn reconcile(&self, target: &ExecutionRef) -> Result<ReconcileEvidence, AppError>;

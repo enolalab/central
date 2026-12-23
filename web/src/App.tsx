@@ -1,4 +1,5 @@
-import { cn } from './components/ui';
+import { useState } from 'react';
+import { Badge, StatusDot, cn } from './components/ui';
 import { collectDriftIssues } from './domain/drift';
 import { GlobalAttentionFeed } from './features/attention/GlobalAttentionFeed';
 import { CommandPalette } from './features/command-palette/CommandPalette';
@@ -13,24 +14,29 @@ import { useCentral } from './state/store';
 
 export function App() {
   const { centerView, activeTab, setActiveTab, activeRun, openInspector } = useCentral();
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const driftCount = collectDriftIssues(activeRun?.state).length;
+  const hasPendingPlan = Boolean(activeRun?.state.pending_plan);
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
-      <Sidebar />
+      <Sidebar mobileOpen={mobileSidebarOpen} onCloseMobile={() => setMobileSidebarOpen(false)} />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <ContextBar />
+        <ContextBar onOpenMobileSidebar={() => setMobileSidebarOpen(true)} />
 
         {centerView === 'attention' ? (
           <GlobalAttentionFeed />
         ) : (
           <div className="flex min-h-0 flex-1 flex-col">
-            <nav className="flex shrink-0 items-center gap-1 border-b border-[var(--line)] bg-[var(--surface)] px-4">
+            <nav className="flex shrink-0 items-center gap-1 border-b border-[var(--line)] bg-[var(--sidebar)] px-4">
               {(
                 [
                   ['leader', 'Leader'],
-                  ['workers', `Tasks & Workers${activeRun?.state.tasks.length ? ` (${activeRun.state.tasks.length})` : ''}`],
+                  [
+                    'workers',
+                    `Tasks & Workers${activeRun?.state.tasks.length ? ` (${activeRun.state.tasks.length})` : ''}`,
+                  ],
                   ['plan', 'Plan'],
                 ] as const
               ).map(([id, label]) => (
@@ -39,22 +45,23 @@ export function App() {
                   type="button"
                   onClick={() => setActiveTab(id)}
                   className={cn(
-                    'border-b-2 px-3 py-2.5 text-xs font-semibold transition cursor-pointer',
+                    'inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-[12.5px] font-medium tabular-nums transition duration-100 ease-out cursor-pointer',
                     activeTab === id
-                      ? 'border-[var(--indigo)] text-[var(--ink)]'
+                      ? 'border-[var(--indigo)] text-[var(--ink)] font-semibold'
                       : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]',
                   )}
                 >
-                  {label}
+                  <span>{label}</span>
+                  {id === 'plan' && hasPendingPlan ? <StatusDot tone="amber" title="Có kế hoạch chờ duyệt" /> : null}
                 </button>
               ))}
               {driftCount > 0 ? (
                 <button
                   type="button"
                   onClick={() => openInspector({ kind: 'drift-overview' })}
-                  className="ml-auto cursor-pointer text-[11px] font-semibold text-[var(--red-text)] hover:underline"
+                  className="ml-auto cursor-pointer"
                 >
-                  Drift ({driftCount})
+                  <Badge tone="red">Drift ({driftCount})</Badge>
                 </button>
               ) : null}
             </nav>

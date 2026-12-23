@@ -128,6 +128,57 @@ pub fn assistant_chunk<'a>(params: &'a Value, session: &str) -> Option<&'a str> 
         .flatten()
 }
 
+pub fn thought_chunk<'a>(params: &'a Value, session: &str) -> Option<&'a str> {
+    let update = &params["update"];
+    if params["sessionId"] != session || update["sessionUpdate"] != "agent_thought_chunk" {
+        return None;
+    }
+    let content_type = update["content"]["type"].as_str();
+    if content_type.is_none() || content_type == Some("text") {
+        if let Some(text) = update["content"]["text"].as_str() {
+            return Some(text);
+        }
+    }
+    update["text"].as_str()
+}
+
+pub fn tool_activity(params: &Value, session: &str) -> Option<central_domain::LeaderActivity> {
+    let update = &params["update"];
+    if params["sessionId"] != session {
+        return None;
+    }
+    let kind_name = update["sessionUpdate"].as_str()?;
+    if kind_name != "tool_call" && kind_name != "tool_call_update" {
+        return None;
+    }
+    let id = update["toolCallId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tool")
+        .to_owned();
+    let title = update["title"]
+        .as_str()
+        .or_else(|| update["name"].as_str())
+        .or_else(|| update["kind"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let kind = update["kind"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let status = update["status"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("in_progress")
+        .to_owned();
+    Some(central_domain::LeaderActivity {
+        id,
+        title,
+        kind,
+        status,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +224,47 @@ mod tests {
             .await
             .unwrap();
         peer.await.unwrap();
+    }
+
+    #[test]
+    fn thought_chunk_and_tool_activity_parse_acp_updates() {
+        let thought = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "Analyzing code..." }
+            }
+        });
+        assert_eq!(thought_chunk(&thought, "s1"), Some("Analyzing code..."));
+        assert_eq!(thought_chunk(&thought, "other"), None);
+
+        let call = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "title": "Read src/lib.rs",
+                "kind": "read",
+                "status": "in_progress"
+            }
+        });
+        let act = tool_activity(&call, "s1").expect("tool_call activity");
+        assert_eq!(act.id, "call-1");
+        assert_eq!(act.title, "Read src/lib.rs");
+        assert_eq!(act.kind.as_deref(), Some("read"));
+        assert_eq!(act.status, "in_progress");
+
+        let update = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "status": "completed"
+            }
+        });
+        let upd = tool_activity(&update, "s1").expect("tool_call_update activity");
+        assert_eq!(upd.id, "call-1");
+        assert_eq!(upd.status, "completed");
     }
 
     #[test]

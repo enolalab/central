@@ -1075,6 +1075,8 @@ pub fn decide(
         Command::CompleteLeaderDiscussion {
             attempt,
             reply,
+            thinking,
+            activities,
             proposal,
             committed_proposal,
             error,
@@ -1083,6 +1085,8 @@ pub fn decide(
             actor,
             *attempt,
             reply,
+            thinking,
+            activities,
             proposal.as_ref(),
             committed_proposal.as_ref(),
             error,
@@ -2032,6 +2036,8 @@ fn queue_leader_discussion(
         intent,
         user: message.to_owned(),
         reply: None,
+        thinking: None,
+        activities: Vec::new(),
         proposal: None,
         error: None,
     });
@@ -2054,6 +2060,8 @@ fn complete_leader_discussion(
     actor: &Actor,
     attempt: AttemptId,
     reply: &Option<String>,
+    thinking: &Option<String>,
+    activities: &[crate::LeaderActivity],
     proposal: Option<&PlanDocumentV1>,
     committed_proposal: Option<&PlanHash>,
     error: &Option<String>,
@@ -2117,6 +2125,15 @@ fn complete_leader_discussion(
     }
     let item = &mut decision.next.leader_discussion[position];
     item.reply.clone_from(reply);
+    item.thinking = thinking.as_ref().and_then(|text| {
+        if text.trim().is_empty() {
+            return None;
+        }
+        let max_bytes = 32 * 1024;
+        let end = text.floor_char_boundary(text.len().min(max_bytes));
+        Some(text[..end].to_owned())
+    });
+    item.activities = activities.iter().take(64).cloned().collect();
     item.error.clone_from(error);
     Ok(decision)
 }

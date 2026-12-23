@@ -378,6 +378,8 @@ fn leader_discussion_creates_only_a_pending_plan_until_the_user_approves() {
             Command::CompleteLeaderDiscussion {
                 attempt,
                 reply: Some(reply.into()),
+                thinking: None,
+                activities: Vec::new(),
                 proposal,
                 committed_proposal: None,
                 error: None,
@@ -481,6 +483,13 @@ fn run_discussion_turn(
         &Command::CompleteLeaderDiscussion {
             attempt,
             reply: Some("Leader reply.".into()),
+            thinking: Some("Checking repo structure before answering.".into()),
+            activities: vec![central_domain::LeaderActivity {
+                id: "tc-1".into(),
+                title: "read_file src/main.rs".into(),
+                kind: Some("read".into()),
+                status: "completed".into(),
+            }],
             proposal,
             committed_proposal: None,
             error: None,
@@ -503,6 +512,12 @@ fn discuss_turn_ignores_proposal() {
     let turn = decision.next.leader_discussion.last().expect("turn");
     assert_eq!(turn.intent, DiscussionIntent::Discuss);
     assert_eq!(turn.reply.as_deref(), Some("Leader reply."));
+    assert_eq!(
+        turn.thinking.as_deref(),
+        Some("Checking repo structure before answering.")
+    );
+    assert_eq!(turn.activities.len(), 1);
+    assert_eq!(turn.activities[0].status, "completed");
     assert_eq!(turn.proposal, None);
 }
 
@@ -547,6 +562,8 @@ fn revise_turn_supersedes_pending_plan() {
         &Command::CompleteLeaderDiscussion {
             attempt,
             reply: Some("Revised the plan.".into()),
+            thinking: None,
+            activities: Vec::new(),
             proposal: Some(changed),
             committed_proposal: None,
             error: None,
@@ -603,6 +620,8 @@ fn complete_leader_discussion_links_mcp_committed_proposal() {
         &Command::CompleteLeaderDiscussion {
             attempt,
             reply: Some("Summarized plan after MCP tool commit.".into()),
+            thinking: None,
+            activities: Vec::new(),
             proposal: None,
             committed_proposal: Some(hash.clone()),
             error: None,
