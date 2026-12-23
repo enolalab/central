@@ -23,6 +23,7 @@ pub mod sync;
 pub mod tasks;
 pub mod usage;
 mod web;
+mod web_fs;
 mod web_providers;
 
 use std::path::PathBuf;
@@ -85,6 +86,8 @@ pub struct AppState {
     /// seals and integration live here. Shared with the scan loop so
     /// dispatches for synced repos get real worktrees.
     pub workspace: Arc<central_infrastructure::workspace::GitWorkspaceManager>,
+    /// Loopback Streamable HTTP MCP host with scoped per-turn leases.
+    pub mcp_host: Arc<crate::mcp::CentralMcpHost>,
     /// Read-only Git observer for external drift detection (None in isolated unit tests).
     pub world_observer: Option<Arc<dyn central_application::ports::WorldObserver>>,
     /// Urgent drift wake flag set on `SiblingPromotion` and `POST /v1/runs/{id}/sync`
@@ -93,13 +96,26 @@ pub struct AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let mcp_routes = Router::new()
+        .route(
+            "/mcp/central",
+            post(crate::mcp::handler::post_mcp)
+                .delete(crate::mcp::handler::delete_mcp)
+                .get(crate::mcp::handler::get_mcp)
+                .layer(DefaultBodyLimit::max(
+                    crate::mcp::guard::MAX_MCP_BODY_BYTES + 4096,
+                )),
+        )
+        .with_state(state.clone());
+
+    let api_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/", get(ui_not_built))
         .route("/app", get(web::index))
         .route("/app/assets/app.js", get(web::app_js))
         .route("/app/assets/app.css", get(web::app_css))
         .route("/app/models", get(web_providers::models))
+        .route("/app/fs/browse", get(web_fs::browse))
         .route("/app/runs/{id}/leader-chat", post(chat::post_leader_chat))
         .route(
             "/app/runs/{id}/leader-workspace-access",
@@ -218,7 +234,9 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             origin::enforce_state,
         ))
-        .with_state(state)
+        .with_state(state);
+
+    Router::new().merge(mcp_routes).merge(api_routes)
 }
 
 async fn healthz(

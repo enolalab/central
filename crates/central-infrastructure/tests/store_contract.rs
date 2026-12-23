@@ -494,3 +494,56 @@ async fn guarded_outbox_transitions_require_dispatch_evidence() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].status, OutboxStatus::Completed);
 }
+
+fn parse_duckdb_bytes(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+    let number: f64 = trimmed[..split].trim().parse().expect("numeric size");
+    let unit = trimmed[split..].trim().to_ascii_lowercase();
+    let scale: f64 = match unit.as_str() {
+        "" | "b" | "bytes" => 1.0,
+        "kb" => 1_000.0,
+        "mb" => 1_000_000.0,
+        "gb" => 1_000_000_000.0,
+        "kib" => 1024.0,
+        "mib" => 1024.0 * 1024.0,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        other => panic!("unexpected DuckDB memory_limit unit: {other:?} (from {raw:?})"),
+    };
+    (number * scale).round() as u64
+}
+
+#[tokio::test]
+async fn duckdb_store_bounds_threads_memory_and_checkpoints_on_drop() {
+    let path = temp_db("runtime-limits-checkpoint");
+    let wal_path = path.with_file_name("central.duckdb.wal");
+    {
+        let store = DuckDbStore::open(&path).expect("open store");
+        let (threads, memory_limit) = store.runtime_limits().await.expect("runtime limits");
+        assert!(
+            (1..=2).contains(&threads),
+            "expected bounded DuckDB threads (default 1), got {threads}"
+        );
+        let bytes = parse_duckdb_bytes(&memory_limit);
+        assert!(
+            bytes > 0 && bytes <= 300 * 1024 * 1024,
+            "expected bounded DuckDB memory_limit (~256MB), got {memory_limit:?} ({bytes} bytes)"
+        );
+        store.commit(batch("a")).await.expect("commit");
+    }
+
+    if wal_path.exists() {
+        let len = std::fs::metadata(&wal_path).expect("wal metadata").len();
+        assert_eq!(len, 0, "expected WAL to be empty after graceful drop");
+    }
+
+    let reopened = DuckDbStore::open(&path).expect("reopen store");
+    let loaded = reopened
+        .load(run_id())
+        .await
+        .expect("load after checkpoint")
+        .expect("run must persist");
+    assert_eq!(loaded.revision, Revision(1));
+}

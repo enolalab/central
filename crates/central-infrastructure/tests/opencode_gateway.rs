@@ -333,10 +333,12 @@ async fn loopback_wire_speaks_verified_protocol() {
 
     let session = gateway
         .open(OpenSession {
+            workspace_read_only: false,
             attempt_id: AttemptId::from_u128(44),
             profile: profile(),
             workspace: "/tmp".to_string(),
             resume_from: None,
+            mcp_endpoint: None,
         })
         .await
         .expect("open binds a server session");

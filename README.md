@@ -1,9 +1,9 @@
 # Central
 
-Local coordinator for long-running agent work: one daemon owns state,
-scheduling, approval, budget and verification; the CLI and any
-independent client drive it through a documented public HTTP API.
-No bundled UI, no remote access — loopback only, one user.
+Local coordinator for long-running agent work. One daemon owns state,
+scheduling, approval, budget and verification. The browser workspace at
+`/app`, CLI and independent clients all use the public HTTP API.
+Central listens on loopback and serves one local user.
 
 ## Layout
 
@@ -12,6 +12,7 @@ crates/central-domain/          pure invariants (no IO)
 crates/central-application/     use cases + ports
 crates/central-infrastructure/  DuckDB, Codex, Git, filesystem, process adapters
 crates/central-server/          daemon, public v1 API, SSE
+crates/central-server/web/      bundled local browser workspace
 crates/central-cli/             the official client (pure API consumer)
 contracts/                      openapi-v1.yaml/json, events schema, examples
 examples/                       independent PowerShell + browser clients

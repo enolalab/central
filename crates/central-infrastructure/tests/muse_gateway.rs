@@ -443,10 +443,12 @@ async fn foreign_notifications_never_sink_our_turn() {
         .with_piped(std::sync::Arc::new(StubPiped));
     let session = gateway
         .open(OpenSession {
+            workspace_read_only: false,
             attempt_id: AttemptId::from_u128(64),
             profile: profile(),
             workspace: "/tmp".to_string(),
             resume_from: None,
+            mcp_endpoint: None,
         })
         .await
         .expect("open binds a server session");
@@ -646,10 +648,12 @@ async fn question_round_trip_reaches_the_wire() {
         );
         let session = gateway
             .open(OpenSession {
+                workspace_read_only: false,
                 attempt_id: AttemptId::from_u128(64),
                 profile: profile(),
                 workspace: "/tmp".to_string(),
                 resume_from: None,
+                mcp_endpoint: None,
             })
             .await
             .expect("open binds a server session");

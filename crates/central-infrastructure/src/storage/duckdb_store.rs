@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use central_application::contracts::{AppError, CommitBatch, OutboxIntent, OutboxStatus, Receipt};
 use central_application::ports::Store;
 use central_domain::{ActorId, CommandId, Event, IntentId, RunId, RunState};
-use duckdb::Connection;
+use duckdb::{Config, Connection};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(feature = "test-support")]
@@ -26,6 +26,28 @@ const MIGRATION_SQL: &str = include_str!("migrations/001_runtime.sql");
 // upgraded P1-P3 databases exactly once.
 const MIGRATION_002_SQL: &str = include_str!("migrations/002_public_api.sql");
 const CHANNEL_CAPACITY: usize = 64;
+const DEFAULT_DUCKDB_THREADS: i64 = 1;
+const MAX_DUCKDB_THREADS: i64 = 8;
+const DEFAULT_DUCKDB_MEMORY_LIMIT: &str = "256MB";
+const DEFAULT_DUCKDB_CHECKPOINT_THRESHOLD: &str = "16MB";
+
+fn duckdb_config() -> Result<Config, AppError> {
+    let threads = std::env::var("CENTRAL_DUCKDB_THREADS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .map(|value| value.clamp(1, MAX_DUCKDB_THREADS))
+        .unwrap_or(DEFAULT_DUCKDB_THREADS);
+    let memory_limit = std::env::var("CENTRAL_DUCKDB_MEMORY_LIMIT")
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_DUCKDB_MEMORY_LIMIT.to_string());
+    Config::default()
+        .threads(threads)
+        .and_then(|cfg| cfg.max_memory(&memory_limit))
+        .and_then(|cfg| cfg.with("checkpoint_threshold", DEFAULT_DUCKDB_CHECKPOINT_THRESHOLD))
+        .map_err(writer::storage_error)
+}
 
 type Reply<T> = oneshot::Sender<Result<T, AppError>>;
 
@@ -123,6 +145,10 @@ enum WriterMessage {
     ListProfiles {
         reply: Reply<Vec<central_application::ports::store::UserProfileRecord>>,
     },
+    #[cfg(feature = "test-support")]
+    RuntimeLimits {
+        reply: Reply<(i64, String)>,
+    },
 }
 
 pub struct DuckDbStore {
@@ -183,6 +209,16 @@ impl DuckDbStore {
         }
     }
 
+    /// Test support: read the active DuckDB thread and memory limits from the
+    /// live writer connection.
+    #[cfg(feature = "test-support")]
+    pub async fn runtime_limits(&self) -> Result<(i64, String), AppError> {
+        let (reply, wait) = oneshot::channel();
+        self.send(WriterMessage::RuntimeLimits { reply }).await?;
+        wait.await
+            .map_err(|_| AppError::Storage("storage writer dropped its reply".to_string()))?
+    }
+
     /// All events persisted for a run, in sequence order.
     pub async fn events(&self, id: RunId) -> Result<Vec<Event>, AppError> {
         let (reply, wait) = oneshot::channel();
@@ -236,7 +272,14 @@ fn writer_loop(
     init: std::sync::mpsc::SyncSender<Result<(), AppError>>,
     fail_point: SharedFailPoint,
 ) {
-    let mut conn = match Connection::open(&path) {
+    let config = match duckdb_config() {
+        Ok(config) => config,
+        Err(error) => {
+            let _ = init.send(Err(error));
+            return;
+        }
+    };
+    let mut conn = match Connection::open_with_flags(&path, config) {
         Ok(conn) => conn,
         Err(error) => {
             let _ = init.send(Err(writer::storage_error(error)));
@@ -341,8 +384,23 @@ fn writer_loop(
             WriterMessage::ListProfiles { reply } => {
                 let _ = reply.send(writer::list_profiles(&conn));
             }
+            #[cfg(feature = "test-support")]
+            WriterMessage::RuntimeLimits { reply } => {
+                let result = conn
+                    .query_row(
+                        "SELECT CAST(current_setting('threads') AS BIGINT), \
+                         CAST(current_setting('memory_limit') AS VARCHAR)",
+                        [],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .map_err(writer::storage_error);
+                let _ = reply.send(result);
+            }
         }
     }
+    // Flush WAL into the main database file on graceful shutdown so the WAL
+    // never grows unbounded across restarts.
+    let _ = conn.execute_batch("CHECKPOINT;");
 }
 
 fn initialize_schema(conn: &Connection) -> Result<(), AppError> {

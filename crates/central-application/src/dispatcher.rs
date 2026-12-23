@@ -30,16 +30,21 @@ use crate::ports::store::UserProfileRecord;
 use central_domain::{
     admission, classify_rejection, failure_for_rejection, Actor, Admission, Attempt, AttemptId,
     AttemptSession, AttemptStatus, ChangeSource, Command, CommandEnvelope, ContentHash,
-    IntegrationCheck, ProfileId, ResolvedProfile, RetryPolicy, RunId, RunState, Task, TaskId,
-    TaskKind, TaskStatus, Timestamp, WorkRequest, WorkRole, WorldRevision, WorldSnapshot,
+    IntegrationCheck, ProfileId, ResolvedProfile, RetryPolicy, RunId, RunState,
+    Task, TaskId, TaskKind, TaskStatus, Timestamp, WorkRequest, WorkRole, WorldRevision,
+    WorldSnapshot,
 };
 
-use crate::contracts::{AppError, DispatchError, DispatchSummary, OpenSession, SendTurn};
+use crate::contracts::{
+    AppError, Capabilities, DispatchError, DispatchSummary, OpenSession, SendTurn,
+};
 use crate::fallback::{choose_fallback, select_fallback, FallbackOverrides};
 use crate::ports::workspace::{
     AutoIntegrationRequest, SnapshotRequest, WorkspaceManager, WorkspaceRef, WorkspaceRequest,
 };
-use crate::ports::{AgentGateway, Clock, IdSource, Store, WorldObserver};
+use crate::ports::{
+    AgentGateway, Clock, IdSource, McpBridgeHost, McpLeaseRole, Store, WorldObserver,
+};
 use crate::retries::RetryAction;
 use crate::retries::{classify_open, classify_send, retries_used, retry_due, retry_not_before};
 use crate::scheduler::{ProfileResolver, DEFAULT_MAX_PARALLEL};
@@ -69,6 +74,7 @@ pub struct Dispatcher {
     /// commit and creates one detached worktree per attempt instead of a
     /// scratch directory.
     workspace: Option<Arc<dyn WorkspaceManager>>,
+    mcp_host: Option<Arc<dyn McpBridgeHost>>,
     world_observer: Option<Arc<dyn WorldObserver>>,
     drift_urgent: Option<Arc<AtomicBool>>,
     scan_notify: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -97,6 +103,7 @@ impl Dispatcher {
             actor,
             attempt_scratch_root: None,
             workspace: None,
+            mcp_host: None,
             world_observer: None,
             drift_urgent: None,
             scan_notify: None,
@@ -137,6 +144,13 @@ impl Dispatcher {
     /// falls back to scratch directories (or the inert label).
     pub fn with_workspace_manager(mut self, manager: Option<Arc<dyn WorkspaceManager>>) -> Self {
         self.workspace = manager;
+        self
+    }
+
+    /// Attach the local loopback MCP bridge host so dispatches to MCP-capable
+    /// gateways receive scoped per-turn credentials.
+    pub fn with_mcp_host(mut self, host: Option<Arc<dyn McpBridgeHost>>) -> Self {
+        self.mcp_host = host;
         self
     }
 
@@ -238,7 +252,10 @@ impl Dispatcher {
         task: &Task,
     ) -> Option<ResolvedProfile> {
         if state.leader_attempts.contains(&attempt.id) {
-            let id = state.leader_profile.as_ref()?;
+            let id = attempt
+                .profile_id
+                .as_ref()
+                .or(state.leader_profile.as_ref())?;
             return self.lookup_profile(id).await;
         }
         if let Some(pinned) = task.profile_id.as_ref() {
@@ -253,18 +270,23 @@ impl Dispatcher {
     /// Whether the harness still serves this attempt's resolved profile.
     /// A mismatch defers the attempt: Central never swaps profiles or
     /// models silently to make a dispatch fit.
-    async fn capabilities_hold(&self, state: &RunState, attempt: &Attempt, task: &Task) -> bool {
-        let Some(profile) = self.resolve_for_attempt(state, attempt, task).await else {
-            return false;
-        };
-        let capabilities = match self.agent.capabilities(&profile).await {
-            Ok(capabilities) => capabilities,
-            Err(_) => return false,
-        };
-        capabilities
+    async fn capabilities_hold(
+        &self,
+        state: &RunState,
+        attempt: &Attempt,
+        task: &Task,
+    ) -> Option<Capabilities> {
+        let profile = self.resolve_for_attempt(state, attempt, task).await?;
+        let capabilities = self.agent.capabilities(&profile).await.ok()?;
+        let model_supported = capabilities
             .features
             .iter()
-            .any(|feature| *feature == format!("model:{}", profile.model))
+            .any(|feature| *feature == format!("model:{}", profile.model));
+        if model_supported {
+            Some(capabilities)
+        } else {
+            None
+        }
     }
 
     /// Dispatch every queued attempt of one run. Counts sent (`Running`),
@@ -346,15 +368,37 @@ impl Dispatcher {
             // A racing dispatcher moved it first; not ours to send.
             _ => return Ok(()),
         };
-        let task = match state.tasks.get(&attempt.task_id) {
-            Some(task) => task.clone(),
-            None => return Ok(()),
-        };
-        let workspace_read_only = state
+        let discussion_turn = state
             .leader_discussion
             .iter()
-            .find(|turn| turn.attempt == attempt_id)
-            .is_some_and(|turn| turn.workspace_read_only);
+            .find(|turn| turn.attempt == attempt_id);
+        let discussion = discussion_turn.is_some();
+        let workspace_read_only = false;
+        let task = if discussion {
+            // An adapter for the existing profile and dispatch gates. This
+            // task is never saved, approved, or queued as worker work.
+            Task {
+                id: attempt.task_id,
+                plan_hash: attempt.plan_hash.clone(),
+                kind: TaskKind::Proposal,
+                objective: state.goal.clone(),
+                status: TaskStatus::Pending,
+                depends_on: Vec::new(),
+                data_depends_on: Vec::new(),
+                verify: central_domain::VerifySpec {
+                    method: "discussion".into(),
+                    criteria: Vec::new(),
+                },
+                profile_id: None,
+                max_repair_rounds: 0,
+                repair_rounds_used: 0,
+            }
+        } else {
+            match state.tasks.get(&attempt.task_id) {
+                Some(task) => task.clone(),
+                None => return Ok(()),
+            }
+        };
         // A deferred safe retry is not due yet: leave it queued and
         // let a later tick (past the virtual-clock deadline) send it.
         // The end-of-scan recount reports it as still pending, and no
@@ -392,8 +436,9 @@ impl Dispatcher {
         // binding still holds: a review never dispatches for a
         // superseded plan.
         let is_leader_review = state.leader_attempts.contains(&attempt_id);
-        if state.active_plan.as_ref() != Some(&task.plan_hash)
-            || (task.status != TaskStatus::Running && !is_leader_review)
+        if !discussion
+            && (state.active_plan.as_ref() != Some(&task.plan_hash)
+                || (task.status != TaskStatus::Running && !is_leader_review))
         {
             return Ok(());
         }
@@ -405,9 +450,9 @@ impl Dispatcher {
                 .dispatch_integration(run_id, &state, &task, attempt_id)
                 .await;
         }
-        if !self.capabilities_hold(&state, &attempt, &task).await {
+        let Some(capabilities) = self.capabilities_hold(&state, &attempt, &task).await else {
             return Ok(());
-        }
+        };
         // The queue-time claim may have been released while the attempt
         // stayed Queued (a racing cancel). No domain transition does this
         // today — the sweep only frees confirmed-terminal owners and Stop
@@ -438,25 +483,45 @@ impl Dispatcher {
         // scratch: only sealed worktrees can ever feed Git integration.
         // A repository without a synced commit defers — Central never
         // invents the base commit.
-        let (workspace, base_commit) = match &self.workspace {
-            Some(manager) => match self.provision_worktree(manager, &state, attempt_id).await? {
-                WorktreeSite::Worktree(ws_ref) => (ws_ref.worktree, Some(ws_ref.base_commit)),
-                WorktreeSite::Defer => return Ok(()),
-                WorktreeSite::Scratch => match &self.attempt_scratch_root {
+        let (workspace, base_commit) = if discussion {
+            let repo = std::path::Path::new(&state.repository);
+            if repo.is_absolute() && repo.is_dir() {
+                (state.repository.clone(), None)
+            } else {
+                let Some(root) = &self.attempt_scratch_root else {
+                    return Ok(());
+                };
+                match provision_attempt_scratch(root, run_id, attempt_id) {
+                    Ok(path) => (path.to_string_lossy().into_owned(), None),
+                    Err(_) => return Ok(()),
+                }
+            }
+        } else {
+            match &self.workspace {
+                Some(manager) => {
+                    match self.provision_worktree(manager, &state, attempt_id).await? {
+                        WorktreeSite::Worktree(ws_ref) => {
+                            (ws_ref.worktree, Some(ws_ref.base_commit))
+                        }
+                        WorktreeSite::Defer => return Ok(()),
+                        WorktreeSite::Scratch => match &self.attempt_scratch_root {
+                            Some(root) => match provision_attempt_scratch(root, run_id, attempt_id)
+                            {
+                                Ok(dir) => (dir.to_string_lossy().into_owned(), None),
+                                Err(_) => return Ok(()),
+                            },
+                            None => (workspace_label(run_id, attempt_id), None),
+                        },
+                    }
+                }
+                None => match &self.attempt_scratch_root {
                     Some(root) => match provision_attempt_scratch(root, run_id, attempt_id) {
                         Ok(dir) => (dir.to_string_lossy().into_owned(), None),
                         Err(_) => return Ok(()),
                     },
                     None => (workspace_label(run_id, attempt_id), None),
                 },
-            },
-            None => match &self.attempt_scratch_root {
-                Some(root) => match provision_attempt_scratch(root, run_id, attempt_id) {
-                    Ok(dir) => (dir.to_string_lossy().into_owned(), None),
-                    Err(_) => return Ok(()),
-                },
-                None => (workspace_label(run_id, attempt_id), None),
-            },
+            }
         };
 
         let base_world = base_commit.map(|head_ref| match state.world_state.as_ref() {
@@ -504,6 +569,56 @@ impl Dispatcher {
             .ok_or_else(|| {
                 AppError::Capability("attempt profile vanished mid-dispatch".to_string())
             })?;
+        let supports_mcp = capabilities.supports_mcp_for(workspace_read_only);
+        let lease_role = if let Some(turn) = discussion_turn {
+            let turn_seq = state
+                .leader_discussion
+                .iter()
+                .position(|item| item.attempt == attempt_id)
+                .map_or(state.leader_discussion.len() as u64, |pos| pos as u64 + 1);
+            Some(match turn.intent {
+                central_domain::DiscussionIntent::Discuss => McpLeaseRole::LeaderDiscuss {
+                    run_id,
+                    turn_seq,
+                    allow_consult: false,
+                },
+                central_domain::DiscussionIntent::Plan => McpLeaseRole::LeaderPlan {
+                    run_id,
+                    turn_seq,
+                    revise: false,
+                    allow_consult: false,
+                },
+                central_domain::DiscussionIntent::Revise => McpLeaseRole::LeaderPlan {
+                    run_id,
+                    turn_seq,
+                    revise: true,
+                    allow_consult: false,
+                },
+            })
+        } else if !is_leader_review {
+            Some(McpLeaseRole::Worker { run_id, attempt_id })
+        } else {
+            None
+        };
+        let minted_lease = if supports_mcp {
+            if let (Some(host), Some(role)) = (&self.mcp_host, lease_role) {
+                match host.mint_lease(role) {
+                    Ok(handle) => {
+                        host.bind_attempt(&handle.lease_id, attempt_id);
+                        Some(handle)
+                    }
+                    Err(error) => {
+                        return self.on_open_error(run_id, attempt_id, error).await;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let lease_id = minted_lease.as_ref().map(|handle| handle.lease_id.clone());
+        let mcp_endpoint = minted_lease.map(|handle| handle.endpoint);
         let session = match self
             .agent
             .open(OpenSession {
@@ -512,14 +627,21 @@ impl Dispatcher {
                 workspace,
                 workspace_read_only,
                 resume_from: None,
+                mcp_endpoint,
             })
             .await
         {
             Ok(session) => session,
             Err(error) => {
+                if let (Some(host), Some(id)) = (&self.mcp_host, &lease_id) {
+                    host.revoke_lease(id);
+                }
                 return self.on_open_error(run_id, attempt_id, error).await;
             }
         };
+        if discussion {
+            self.agent.enable_reply_preview(&session);
+        }
         let turn = self
             .agent
             .send(SendTurn {
@@ -530,6 +652,12 @@ impl Dispatcher {
                 command_id: self.ids.next_command_id(),
             })
             .await;
+        if let (Some(host), Some(id)) = (&self.mcp_host, &lease_id) {
+            match &turn {
+                Ok(turn_ref) => host.attach_turn(id, &turn_ref.turn_id),
+                Err(_) => host.revoke_lease(id),
+            }
+        }
         self.on_send_outcome(run_id, attempt_id, session, turn, summary)
             .await
     }
@@ -851,16 +979,14 @@ impl Dispatcher {
             Some(attempt) => attempt.clone(),
             None => return Ok(()),
         };
+        // A leader turn never falls back to a worker profile.
+        if state.leader_attempts.contains(&attempt_id) {
+            return self.fail_attempt(run_id, attempt_id).await;
+        }
         let task = match state.tasks.get(&attempt.task_id) {
             Some(task) => task.clone(),
             None => return Ok(()),
         };
-        // Leader reviews never fall back to a worker chain: a quota/auth
-        // refusal on the leader profile fails loudly instead of silently
-        // substituting another agent.
-        if state.leader_attempts.contains(&attempt_id) {
-            return self.fail_attempt(run_id, attempt_id).await;
-        }
         let current = match self.resolve_for_attempt(&state, &attempt, &task).await {
             Some(profile) => profile,
             // No servable profile: park without touching the chain.
@@ -998,11 +1124,24 @@ impl Dispatcher {
                     // A stop raced the receipt: the attempt is
                     // reconciling; the session binding is lost with the
                     // failed commit and reconcile must rediscover it.
-                    Err(AppError::Conflict(_)) => Ok(()),
-                    Err(other) => Err(other),
+                    Err(AppError::Conflict(_)) => {
+                        if let Some(host) = &self.mcp_host {
+                            host.revoke_attempt(attempt_id);
+                        }
+                        Ok(())
+                    }
+                    Err(other) => {
+                        if let Some(host) = &self.mcp_host {
+                            host.revoke_attempt(attempt_id);
+                        }
+                        Err(other)
+                    }
                 }
             }
             Err(DispatchError::OutcomeUnknown(_)) => {
+                if let Some(host) = &self.mcp_host {
+                    host.revoke_attempt(attempt_id);
+                }
                 match self
                     .execute_on(
                         run_id,

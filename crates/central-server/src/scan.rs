@@ -22,7 +22,7 @@ use central_application::contracts::AppError;
 use central_application::inbox::SecretVault;
 use central_application::ports::workspace::WorkspaceManager;
 use central_application::ports::{
-    AgentGateway, Clock, IdSource, ObservedWorld, Store, SyncIntake, WorldObserver,
+    AgentGateway, Clock, IdSource, McpBridgeHost, ObservedWorld, Store, SyncIntake, WorldObserver,
 };
 use central_application::redaction::redact_text;
 use central_application::scheduler::{Scheduler, SchedulerConfig};
@@ -125,6 +125,7 @@ fn scheduler_for(
     config: &ScanConfig,
     secrets: &Arc<SecretVault>,
     workspace: Option<Arc<dyn WorkspaceManager>>,
+    mcp_host: Option<Arc<dyn McpBridgeHost>>,
     world_observer: Option<Arc<dyn WorldObserver>>,
     drift_urgent: Option<Arc<AtomicBool>>,
     scan_notify: Option<Arc<Notify>>,
@@ -143,6 +144,7 @@ fn scheduler_for(
     )?
     .with_secrets(Arc::clone(secrets))
     .with_workspace(workspace)
+    .with_mcp_host(mcp_host)
     .with_world_observer(world_observer)
     .with_drift_urgent(drift_urgent)
     .with_scan_notify(notify_cb))
@@ -460,7 +462,7 @@ pub async fn tick_all(
     last_tick: &mut HashMap<RunId, Timestamp>,
 ) -> (usize, usize, usize) {
     let mut pending_dirty = HashMap::new();
-    tick_all_with_drift(
+    let (ticked, sent, unknown, _) = tick_pass(
         store,
         clock,
         ids,
@@ -472,10 +474,13 @@ pub async fn tick_all(
         None,
         None,
         None,
+        None,
+        None,
         &mut pending_dirty,
         last_tick,
     )
-    .await
+    .await;
+    (ticked, sent, unknown)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -494,7 +499,7 @@ pub async fn tick_all_with_drift(
     pending_dirty: &mut HashMap<PathBuf, (ObservedWorld, Instant)>,
     last_tick: &mut HashMap<RunId, Timestamp>,
 ) -> (usize, usize, usize) {
-    tick_all_with_drift_and_sync(
+    let (ticked, sent, unknown, _) = tick_pass(
         store,
         clock,
         ids,
@@ -503,6 +508,7 @@ pub async fn tick_all_with_drift(
         config,
         secrets,
         workspace,
+        None,
         world_observer,
         drift_urgent,
         scan_notify,
@@ -510,11 +516,12 @@ pub async fn tick_all_with_drift(
         pending_dirty,
         last_tick,
     )
-    .await
+    .await;
+    (ticked, sent, unknown)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn tick_all_with_drift_and_sync(
+async fn tick_pass(
     store: &Arc<dyn Store>,
     clock: &Arc<dyn Clock>,
     ids: &Arc<dyn IdSource>,
@@ -523,13 +530,14 @@ pub async fn tick_all_with_drift_and_sync(
     config: &ScanConfig,
     secrets: &Arc<SecretVault>,
     workspace: Option<Arc<dyn WorkspaceManager>>,
+    mcp_host: Option<Arc<dyn McpBridgeHost>>,
     world_observer: Option<Arc<dyn WorldObserver>>,
     drift_urgent: Option<Arc<AtomicBool>>,
     scan_notify: Option<Arc<Notify>>,
     sync_intake: Option<&Arc<dyn SyncIntake>>,
     pending_dirty: &mut HashMap<PathBuf, (ObservedWorld, Instant)>,
     last_tick: &mut HashMap<RunId, Timestamp>,
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, bool) {
     let scheduler = match scheduler_for(
         store,
         clock,
@@ -539,6 +547,7 @@ pub async fn tick_all_with_drift_and_sync(
         config,
         secrets,
         workspace.clone(),
+        mcp_host,
         world_observer.clone(),
         drift_urgent.clone(),
         scan_notify,
@@ -546,7 +555,7 @@ pub async fn tick_all_with_drift_and_sync(
         Ok(scheduler) => scheduler,
         Err(error) => {
             eprintln!("central-server: scan scheduler unavailable: {error}");
-            return (0, 0, 0);
+            return (0, 0, 0, false);
         }
     };
     let now = clock.now();
@@ -555,7 +564,7 @@ pub async fn tick_all_with_drift_and_sync(
         Ok(ids) => ids,
         Err(error) => {
             eprintln!("central-server: scan cannot list runs: {error}");
-            return (0, 0, 0);
+            return (0, 0, 0, false);
         }
     };
     let mut running_runs: Vec<(RunId, RunState)> = Vec::new();
@@ -604,9 +613,23 @@ pub async fn tick_all_with_drift_and_sync(
     let mut ticked = 0;
     let mut sent = 0;
     let mut unknown = 0;
-    for (run_id, _state) in running_runs {
+    let mut streaming = false;
+    for (run_id, state) in running_runs {
         let last = last_tick.get(&run_id).copied().unwrap_or(Timestamp(0));
-        if !scheduler.should_tick(last, now) {
+        let discussion = state
+            .leader_discussion
+            .last()
+            .and_then(|turn| state.attempts.get(&turn.attempt));
+        let fresh_discussion = discussion.is_some_and(|attempt| {
+            attempt.status == AttemptStatus::Queued && attempt.created_at > last
+        });
+        let live_discussion =
+            discussion.is_some_and(|attempt| attempt.status == AttemptStatus::Running);
+        streaming |= live_discussion || fresh_discussion;
+        if !fresh_discussion && !scheduler.should_tick(last, now) {
+            if live_discussion {
+                scheduler.observe_leader_preview(run_id).await;
+            }
             continue;
         }
         match scheduler.tick(run_id).await {
@@ -621,7 +644,7 @@ pub async fn tick_all_with_drift_and_sync(
             }
         }
     }
-    (ticked, sent, unknown)
+    (ticked, sent, unknown, streaming)
 }
 
 /// Spawn the background scan loop. The loop wakes on the interval or on
@@ -638,6 +661,7 @@ pub fn spawn_scan_loop(
     notify: Arc<Notify>,
     secrets: Arc<SecretVault>,
     workspace: Option<Arc<dyn WorkspaceManager>>,
+    mcp_host: Option<Arc<dyn McpBridgeHost>>,
     world_observer: Option<Arc<dyn WorldObserver>>,
     drift_urgent: Option<Arc<AtomicBool>>,
     sync_intake: Option<Arc<dyn SyncIntake>>,
@@ -646,13 +670,19 @@ pub fn spawn_scan_loop(
         let mut last_tick: HashMap<RunId, Timestamp> = HashMap::new();
         let mut pending_dirty: HashMap<PathBuf, (ObservedWorld, Instant)> = HashMap::new();
         let interval = Duration::from_millis(config.interval_ms.max(1));
+        let mut streaming = false;
         loop {
-            let delay = next_dirty_delay(&pending_dirty, interval, Instant::now());
+            let base_delay = if streaming {
+                interval.min(Duration::from_millis(350))
+            } else {
+                interval
+            };
+            let delay = next_dirty_delay(&pending_dirty, base_delay, Instant::now());
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = notify.notified() => {}
             }
-            tick_all_with_drift_and_sync(
+            let (_, _, _, active) = tick_pass(
                 &store,
                 &clock,
                 &ids,
@@ -661,6 +691,7 @@ pub fn spawn_scan_loop(
                 &config,
                 &secrets,
                 workspace.clone(),
+                mcp_host.clone(),
                 world_observer.clone(),
                 drift_urgent.clone(),
                 Some(Arc::clone(&notify)),
@@ -669,6 +700,7 @@ pub fn spawn_scan_loop(
                 &mut last_tick,
             )
             .await;
+            streaming = active;
         }
     })
 }

@@ -139,6 +139,14 @@ pub struct AnswerBody {
     pub message: Option<String>,
     /// Secret answer plaintext. Vaulted memory-only; never persisted.
     pub secret: Option<String>,
+    pub action: Option<QuestionAction>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuestionAction {
+    Decline,
+    Cancel,
 }
 
 #[derive(Deserialize)]
@@ -267,11 +275,12 @@ pub async fn post_answer(
         .as_ref()
         .is_some_and(|text| !text.trim().is_empty());
     let has_secret = body.secret.as_ref().is_some_and(|text| !text.is_empty());
-    if has_message == has_secret {
+    if usize::from(has_message) + usize::from(has_secret) + usize::from(body.action.is_some()) != 1
+    {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
             "validation_failed",
-            "answer needs exactly one of message or secret",
+            "answer needs exactly one of message, secret or action",
         ));
     }
     let runtime = runtime_for(&state, run_id);
@@ -290,7 +299,11 @@ pub async fn post_answer(
             .await
             .map_err(app_error_response)?
     } else {
-        let message = body.message.unwrap_or_default();
+        let payload = match body.action {
+            Some(QuestionAction::Decline) => central_domain::AnswerPayload::Decline,
+            Some(QuestionAction::Cancel) => central_domain::AnswerPayload::Cancel,
+            None => central_domain::AnswerPayload::Plain(body.message.unwrap_or_default()),
+        };
         let revision = current_revision(&state, run_id).await?;
         let envelope = central_domain::CommandEnvelope {
             id: state.ids.next_command_id(),
@@ -298,7 +311,7 @@ pub async fn post_answer(
             command: central_domain::Command::AnswerQuestion {
                 key,
                 preview_hash,
-                payload: central_domain::AnswerPayload::Plain(message),
+                payload,
             },
         };
         runtime

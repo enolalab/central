@@ -1,6 +1,7 @@
 pub mod api;
 pub mod bootstrap;
 pub mod http;
+pub mod mcp;
 pub mod recovery;
 pub mod scan;
 

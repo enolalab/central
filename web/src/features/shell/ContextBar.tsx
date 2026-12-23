@@ -58,7 +58,7 @@ export function ContextBar() {
             <span>Leader: {leader ? leader.name : 'chưa chọn'}</span>
             {access ? (
               <span className={access.readable ? 'text-[var(--teal-text)]' : 'text-[var(--muted)]'}>
-                {access.readable ? '✓ đọc mã' : '✗ đọc mã'}
+                {access.readable ? '✓ workspace' : '✗ workspace'}
               </span>
             ) : null}
           </button>

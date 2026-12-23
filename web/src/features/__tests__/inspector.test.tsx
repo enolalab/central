@@ -12,7 +12,7 @@ import { DriftInspector } from '../inspector/DriftInspector';
 import { InboxInspector } from '../inspector/InboxInspector';
 import { RepoDefaultsInspector } from '../inspector/RepoDefaultsInspector';
 import { WorkerInspector } from '../inspector/WorkerInspector';
-import { AgentSettingsModal, ConnectModal, StopConfirmModal } from '../settings/Modals';
+import { AddRepoModal, AgentSettingsModal, ConnectModal, StopConfirmModal } from '../settings/Modals';
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -727,11 +727,11 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     await waitFor(() => expect(within(dialog).getByText(/v0\.167\.1 · 2 models/i)).toBeInTheDocument());
 
     await userEvent.click(within(dialog).getByRole('button', { name: 'Tạo profile' }));
-    expect(within(dialog).getByText(/Vui lòng nhập tên profile và model id/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Vui lòng nhập tên profile và chọn model/i)).toBeInTheDocument();
     expect(calls.filter((c) => c.url === '/v1/profiles' && c.method === 'POST')).toHaveLength(0);
 
     await userEvent.type(within(dialog).getByPlaceholderText('Tên profile'), '  Fast Codex  ');
-    await userEvent.type(within(dialog).getByPlaceholderText('model id'), '  gpt-5-mini  ');
+    await userEvent.selectOptions(within(dialog).getByLabelText('Chọn model'), 'gpt-5-mini');
     await userEvent.click(within(dialog).getByRole('button', { name: 'Tạo profile' }));
 
     await waitFor(() => {
@@ -740,11 +740,12 @@ describe('Inspector, Modals & App Command Cockpit', () => {
         name: 'Fast Codex',
         provider: 'codex',
         model: 'gpt-5-mini',
+        effort: 'medium',
       });
     });
   });
 
-  it('AgentSettingsModal lists agy provider, populates datalist suggestions from /app/models, and submits provider agy', async () => {
+  it('AgentSettingsModal lists agy provider, populates model dropdown from /app/models, and submits provider agy', async () => {
     const run = makeSnapshot('run-agy', '/repos/agy');
     const { calls } = setupSeededFetch({
       runs: [run],
@@ -824,29 +825,24 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     const agyOption = within(providerSelect).getByRole('option', { name: 'agy' }) as HTMLOptionElement;
     expect(agyOption.value).toBe('agy');
 
-    const modelInput = within(dialog).getByPlaceholderText('model id') as HTMLInputElement;
-    await userEvent.type(modelInput, 'gpt-5');
-    expect(modelInput.value).toBe('gpt-5');
+    const modelSelect = within(dialog).getByLabelText('Chọn model') as HTMLSelectElement;
+    await waitFor(() => expect(modelSelect.value).toBe('gpt-5'));
 
     await userEvent.selectOptions(providerSelect, 'agy');
+    await waitFor(() => expect(within(dialog).getByText('Chờ khởi động lại')).toBeInTheDocument());
 
-    expect(modelInput.value).toBe('');
-    expect(modelInput.getAttribute('list')).toBe('central-model-suggestions');
-    await waitFor(() => expect(within(dialog).getByText('Chưa kích hoạt')).toBeInTheDocument());
-
-    const datalist = dialog.querySelector('datalist#central-model-suggestions');
-    expect(datalist).not.toBeNull();
     await waitFor(() => {
-      const optionValues = Array.from(datalist!.querySelectorAll('option')).map((opt) => opt.getAttribute('value'));
+      const optionValues = Array.from(modelSelect.querySelectorAll('option')).map((opt) => opt.value);
       expect(optionValues).toEqual([
         'gemini-4-hydrogen',
         'gemini-4-neon',
         'gemini-pro-orchestrator-neon',
+        '__custom__',
       ]);
     });
 
     await userEvent.type(within(dialog).getByPlaceholderText('Tên profile'), 'Agy Neon');
-    await userEvent.type(modelInput, 'gemini-4-neon');
+    await userEvent.selectOptions(modelSelect, 'gemini-4-neon');
     await userEvent.click(within(dialog).getByRole('button', { name: 'Tạo profile' }));
 
     await waitFor(() => {
@@ -855,6 +851,7 @@ describe('Inspector, Modals & App Command Cockpit', () => {
         name: 'Agy Neon',
         provider: 'agy',
         model: 'gemini-4-neon',
+        effort: 'medium',
       });
     });
   });
@@ -1115,7 +1112,8 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     );
 
     await userEvent.type(within(agentDialog).getByPlaceholderText('Tên profile'), 'Dup Profile');
-    await userEvent.type(within(agentDialog).getByPlaceholderText('model id'), 'gpt-5');
+    await userEvent.selectOptions(within(agentDialog).getByLabelText('Chọn model'), '__custom__');
+    await userEvent.type(within(agentDialog).getByPlaceholderText('Nhập model id...'), 'gpt-5');
     await userEvent.click(within(agentDialog).getByRole('button', { name: 'Tạo profile' }));
     await waitFor(() => expect(within(agentDialog).getByText('Tên profile đã tồn tại')).toBeInTheDocument());
 
@@ -1138,5 +1136,268 @@ describe('Inspector, Modals & App Command Cockpit', () => {
     fireEvent.change(fileInput, { target: { files: [badFile] } });
     await waitFor(() => expect(within(connectDialog).getByText('Không thể đọc file')).toBeInTheDocument());
     expect(fileInput.value).toBe('');
+  });
+
+  it('AgentSettingsModal populates model & effort dropdowns and handles disconnected / 401 auth states cleanly', async () => {
+    const run = makeSnapshot('run-prof', '/repos/p');
+    const { calls } = setupSeededFetch({
+      runs: [run],
+      onRequest: ({ url, method }) => {
+        if (url === '/app/models') {
+          return jsonResponse({
+            items: [
+              {
+                provider: 'agy',
+                models: ['gemini-4-neon'],
+                discovered: ['gemini-4-hydrogen'],
+                reasoning_efforts: {
+                  'gemini-4-neon': { values: ['low', 'high'], default: 'high' },
+                  'gemini-4-hydrogen': { values: ['low', 'medium'], default: 'medium' },
+                },
+              },
+            ],
+          });
+        }
+        if (url === '/v1/profiles' && method === 'POST') {
+          return jsonResponse({ error: { code: 'auth_required', message: 'missing or invalid bearer token' } }, 401);
+        }
+        return undefined;
+      },
+    });
+
+    render(
+      <CentralProvider>
+        <HarnessControls />
+        <AgentSettingsModal />
+        <ConnectModal />
+      </CentralProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('active-run-id')).toHaveTextContent('run-prof'));
+    await userEvent.click(screen.getByRole('button', { name: 'Open Agent Modal' }));
+    const agentDialog = await screen.findByRole('dialog');
+
+    await userEvent.selectOptions(within(agentDialog).getByLabelText('Chọn provider'), 'agy');
+    const modelSelect = within(agentDialog).getByLabelText('Chọn model') as HTMLSelectElement;
+    await waitFor(() => expect(within(modelSelect).getByRole('option', { name: 'gemini-4-neon' })).toBeInTheDocument());
+    await userEvent.selectOptions(modelSelect, 'gemini-4-neon');
+
+    const effortSelect = within(agentDialog).getByLabelText('Mức suy luận') as HTMLSelectElement;
+    await waitFor(() => expect(effortSelect.value).toBe('high'));
+
+    await userEvent.type(within(agentDialog).getByPlaceholderText('Tên profile'), 'Neon Leader');
+    await userEvent.click(within(agentDialog).getByRole('button', { name: 'Tạo profile' }));
+
+    await waitFor(() => {
+      const post = calls.find((c) => c.url === '/v1/profiles' && c.method === 'POST');
+      expect(post?.body).toEqual({
+        name: 'Neon Leader',
+        provider: 'agy',
+        model: 'gemini-4-neon',
+        effort: 'high',
+      });
+    });
+    await waitFor(() =>
+      expect(within(agentDialog).getAllByText(/Phiên kết nối không hợp lệ hoặc đã hết hạn/).length).toBeGreaterThan(0),
+    );
+    await userEvent.click(within(agentDialog).getAllByRole('button', { name: 'Kết nối lại' })[0]);
+    expect(await screen.findByRole('heading', { name: 'Kết nối Central' })).toBeInTheDocument();
+  });
+
+  it('AddRepoModal browses directories, shows Git badges, navigates into folders, and opens selected repo', async () => {
+    const run = makeSnapshot('run-fs', '/home/user/Code/alpha');
+    setupSeededFetch({
+      runs: [run],
+      onRequest: ({ url }) => {
+        if (url === '/app/fs/browse') {
+          return jsonResponse({
+            current: '/home/user',
+            parent: '/home',
+            is_git: false,
+            roots: [{ label: 'Home', path: '/home/user' }],
+            entries: [{ name: 'Code', path: '/home/user/Code', is_git: false }],
+          });
+        }
+        if (url === '/app/fs/browse?path=%2Fhome%2Fuser%2FCode') {
+          return jsonResponse({
+            current: '/home/user/Code',
+            parent: '/home/user',
+            is_git: false,
+            roots: [{ label: 'Home', path: '/home/user' }],
+            entries: [{ name: 'demo-repo', path: '/home/user/Code/demo-repo', is_git: true }],
+          });
+        }
+        return undefined;
+      },
+    });
+
+    function OpenAddRepoButton() {
+      const { setModal, selectedRepo } = useCentral();
+      return (
+        <div>
+          <button type="button" onClick={() => setModal('add-repo')}>
+            Open Add Repo Modal
+          </button>
+          <span data-testid="picked-repo">{selectedRepo}</span>
+        </div>
+      );
+    }
+
+    render(
+      <CentralProvider>
+        <OpenAddRepoButton />
+        <AddRepoModal />
+      </CentralProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('picked-repo')).toHaveTextContent('/home/user/Code/alpha'));
+    await userEvent.click(screen.getByRole('button', { name: 'Open Add Repo Modal' }));
+    const dialog = await screen.findByRole('dialog');
+
+    await waitFor(() => expect(within(dialog).getByText('Code')).toBeInTheDocument());
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Vào' }));
+
+    await waitFor(() => expect(within(dialog).getByText('demo-repo')).toBeInTheDocument());
+    expect(within(dialog).getByText('Git')).toBeInTheDocument();
+
+    await userEvent.click(within(dialog).getByText('demo-repo'));
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Mở repo' }));
+
+    await waitFor(() => expect(screen.getByTestId('picked-repo')).toHaveTextContent('/home/user/Code/demo-repo'));
+  });
+
+  it('AgentSettingsModal disables submit and offers Kết nối ngay when disconnected', async () => {
+    vi.stubGlobal('fetch', vi.fn());
+    sessionStorage.clear();
+
+    render(
+      <CentralProvider>
+        <HarnessControls />
+        <AgentSettingsModal />
+        <ConnectModal />
+      </CentralProvider>,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: 'Open Agent Modal' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/Bạn chưa kết nối với daemon Central/)).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Tạo profile' })).toBeDisabled();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Kết nối ngay' }));
+    expect(await screen.findByRole('heading', { name: 'Kết nối Central' })).toBeInTheDocument();
+  });
+
+  it('AgentSettingsModal activates an installed unconfigured agy harness and shows restart notice', async () => {
+    const run = makeSnapshot('run-agy', '/home/user/Code/hrm');
+    let saved = false;
+    const { calls } = setupSeededFetch({
+      runs: [run],
+      profiles: [
+        {
+          profile_id: 'prof-agy',
+          name: 'AGY',
+          provider: 'agy',
+          model: 'gemini-4-carbon',
+          effort: 'medium',
+          capability: { status: 'unsupported', detail: 'provider not configured' },
+        },
+      ],
+      onRequest: ({ url, method }) => {
+        if (url === '/app/models') {
+          return jsonResponse({
+            items: [
+              {
+                provider: 'agy',
+                models: [],
+                discovered: ['gemini-4-carbon', 'gemini-helium'],
+              },
+            ],
+          });
+        }
+        if (url === '/app/provider-settings' && method === 'GET') {
+          return jsonResponse({
+            items: [
+              {
+                provider: 'agy',
+                active: false,
+                configured: saved,
+                valid_json: true,
+                installed: true,
+                cli_version: '1.6.2',
+                supported_versions: ['1.6.2'],
+                models: saved ? ['gemini-4-carbon', 'gemini-helium'] : [],
+                enable_catalog_models: true,
+                revision: saved ? 'rev-agy-2' : null,
+              },
+            ],
+          });
+        }
+        if (url === '/app/provider-settings' && method === 'POST') {
+          saved = true;
+          return jsonResponse({ status: 'saved', restart_required: true });
+        }
+        return undefined;
+      },
+    });
+
+    render(
+      <CentralProvider>
+        <HarnessControls />
+        <AgentSettingsModal />
+      </CentralProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('active-run-id')).toHaveTextContent('run-agy'));
+    await userEvent.click(screen.getByRole('button', { name: 'Open Agent Modal' }));
+    const dialog = await screen.findByRole('dialog');
+
+    expect(await within(dialog).findByText('Chưa khả dụng')).toBeInTheDocument();
+    expect(within(dialog).getByText('Chưa kích hoạt')).toBeInTheDocument();
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Kích hoạt' }));
+
+    await waitFor(() => {
+      const post = calls.find((c) => c.url === '/app/provider-settings' && c.method === 'POST');
+      expect(post?.body).toEqual({
+        provider: 'agy',
+        cli_version: '1.6.2',
+        models: ['gemini-4-carbon', 'gemini-helium'],
+        enable_catalog_models: true,
+        revision: null,
+      });
+    });
+
+    expect(await within(dialog).findByText('Chờ khởi động lại')).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/Đã lưu cấu hình agy vào ~\/\.central\/agy\.json\. Hãy khởi động lại daemon Central để kích hoạt\./),
+    ).toBeInTheDocument();
+  });
+
+  it('RepoDefaultsInspector warns when a selected profile harness is unsupported', async () => {
+    const run = makeSnapshot('run-hrm', '/home/user/Code/hrm', {
+      leader_profile: 'prof-agy-leader',
+    });
+    setupSeededFetch({
+      runs: [run],
+      profiles: [
+        {
+          profile_id: 'prof-agy-leader',
+          name: 'AGY',
+          provider: 'agy',
+          model: 'gemini-4-carbon',
+          effort: 'medium',
+          capability: { status: 'unsupported', detail: 'provider not configured' },
+        },
+      ],
+    });
+
+    render(
+      <CentralProvider>
+        <RepoDefaultsInspector />
+      </CentralProvider>,
+    );
+
+    expect(
+      await screen.findByText(/Harness của profile đang chọn chưa được kích hoạt trên daemon/i),
+    ).toBeInTheDocument();
   });
 });

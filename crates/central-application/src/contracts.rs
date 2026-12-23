@@ -176,11 +176,81 @@ impl fmt::Display for DispatchError {
 
 impl std::error::Error for DispatchError {}
 
+/// Capability feature advertised by gateways that enforce a verified
+/// read-only workspace posture for discussion sessions.
+pub const WORKSPACE_READ_ONLY_FEATURE: &str = "workspace:read-only";
+/// Capability feature advertised by gateways that can mount an internal
+/// loopback Streamable HTTP MCP bridge server per session.
+pub const MCP_STREAMABLE_HTTP_FEATURE: &str = "mcp:streamable-http";
+/// Capability feature advertised by gateways that cannot mount the internal
+/// loopback MCP bridge server on read-only workspace sessions.
+pub const MCP_READ_ONLY_UNSUPPORTED_FEATURE: &str = "mcp:read-only-unsupported";
+/// Capability feature advertised by gateways that wait/pull turn output
+/// synchronously on tool or turn calls (e.g. ACP).
+pub const DELIVERY_PULL_FEATURE: &str = "delivery:pull";
+/// Capability feature advertised by gateways that stream events/pushes
+/// asynchronously (e.g. Codex app-server).
+pub const DELIVERY_PUSH_FEATURE: &str = "delivery:push";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub provider: String,
     pub supports_resume: bool,
     pub features: Vec<String>,
+}
+
+impl Capabilities {
+    pub fn supports_workspace_read_only(&self) -> bool {
+        self.features
+            .iter()
+            .any(|feature| feature == WORKSPACE_READ_ONLY_FEATURE)
+    }
+
+    pub fn supports_mcp_streamable_http(&self) -> bool {
+        self.features
+            .iter()
+            .any(|feature| feature == MCP_STREAMABLE_HTTP_FEATURE)
+    }
+
+    pub fn supports_mcp_for(&self, workspace_read_only: bool) -> bool {
+        self.supports_mcp_streamable_http()
+            && !(workspace_read_only
+                && self
+                    .features
+                    .iter()
+                    .any(|f| f == MCP_READ_ONLY_UNSUPPORTED_FEATURE))
+    }
+
+    pub fn supports_delivery_push(&self) -> bool {
+        self.features
+            .iter()
+            .any(|feature| feature == DELIVERY_PUSH_FEATURE)
+    }
+
+    pub fn supports_delivery_pull(&self) -> bool {
+        self.features
+            .iter()
+            .any(|feature| feature == DELIVERY_PULL_FEATURE)
+    }
+}
+
+/// Ephemeral loopback MCP server endpoint injected into a gateway session.
+/// `bearer_token` is redacted in `Debug` output and never persisted.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpEndpoint {
+    pub url: String,
+    pub bearer_token: String,
+    pub server_name: String,
+}
+
+impl fmt::Debug for McpEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpEndpoint")
+            .field("url", &self.url)
+            .field("bearer_token", &"[redacted]")
+            .field("server_name", &self.server_name)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +282,8 @@ pub struct OpenSession {
     #[serde(default)]
     pub workspace_read_only: bool,
     pub resume_from: Option<SessionRef>,
+    #[serde(default, skip_serializing)]
+    pub mcp_endpoint: Option<McpEndpoint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,4 +413,113 @@ pub fn command_payload_hash(envelope: &CommandEnvelope) -> Result<ContentHash, A
         hex.push_str(&format!("{byte:02x}"));
     }
     Ok(ContentHash::from_hex(hex))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Capabilities, McpEndpoint, OpenSession, DELIVERY_PULL_FEATURE, DELIVERY_PUSH_FEATURE,
+        MCP_READ_ONLY_UNSUPPORTED_FEATURE, MCP_STREAMABLE_HTTP_FEATURE,
+        WORKSPACE_READ_ONLY_FEATURE,
+    };
+    use central_domain::{AttemptId, ContentHash, ProfileId, ResolvedProfile};
+
+    #[test]
+    fn mcp_endpoint_debug_redacts_bearer_token() {
+        let endpoint = McpEndpoint {
+            url: "http://127.0.0.1:7878/mcp/central".to_string(),
+            bearer_token: "super-secret-lease-token-123".to_string(),
+            server_name: "central".to_string(),
+        };
+        let rendered = format!("{endpoint:?}");
+        assert!(!rendered.contains("super-secret-lease-token-123"));
+        assert!(rendered.contains("[redacted]"));
+        assert!(rendered.contains("http://127.0.0.1:7878/mcp/central"));
+    }
+
+    #[test]
+    fn open_session_deserializes_legacy_payload_without_mcp_endpoint_and_skips_serializing_token() {
+        let legacy = serde_json::json!({
+            "attempt_id": AttemptId::from_u128(10),
+            "profile": ResolvedProfile {
+                id: ProfileId::from_u128(1),
+                provider: "codex".to_string(),
+                model: "gpt-6-luna".to_string(),
+                effort: "medium".to_string(),
+                skills: vec![],
+                subagents: vec![],
+                permissions: vec![],
+                fallbacks: vec![],
+                hash: ContentHash::from_hex("a".repeat(64)),
+            },
+            "workspace": "/tmp/ws",
+            "workspace_read_only": true,
+            "resume_from": null
+        });
+        let mut parsed: OpenSession = serde_json::from_value(legacy).expect("legacy open session");
+        assert!(parsed.mcp_endpoint.is_none());
+
+        parsed.mcp_endpoint = Some(McpEndpoint {
+            url: "http://127.0.0.1:7878/mcp/central".to_string(),
+            bearer_token: "do-not-serialize-me".to_string(),
+            server_name: "central".to_string(),
+        });
+        let encoded = serde_json::to_string(&parsed).expect("serialize open session");
+        assert!(!encoded.contains("do-not-serialize-me"));
+    }
+
+    #[test]
+    fn capabilities_report_mcp_and_delivery_features() {
+        let caps = Capabilities {
+            provider: "codex".to_string(),
+            supports_resume: true,
+            features: vec![
+                WORKSPACE_READ_ONLY_FEATURE.to_string(),
+                MCP_STREAMABLE_HTTP_FEATURE.to_string(),
+                DELIVERY_PUSH_FEATURE.to_string(),
+            ],
+        };
+        assert!(caps.supports_workspace_read_only());
+        assert!(caps.supports_mcp_streamable_http());
+        assert!(caps.supports_delivery_push());
+        assert!(!caps.supports_delivery_pull());
+
+        let pull_caps = Capabilities {
+            provider: "acp".to_string(),
+            supports_resume: false,
+            features: vec![DELIVERY_PULL_FEATURE.to_string()],
+        };
+        assert!(pull_caps.supports_delivery_pull());
+        assert!(!pull_caps.supports_mcp_streamable_http());
+    }
+
+    #[test]
+    fn supports_mcp_for_respects_read_only_unsupported_flag() {
+        let full = Capabilities {
+            provider: "codex".to_string(),
+            supports_resume: true,
+            features: vec![MCP_STREAMABLE_HTTP_FEATURE.to_string()],
+        };
+        assert!(full.supports_mcp_for(false));
+        assert!(full.supports_mcp_for(true));
+
+        let hybrid = Capabilities {
+            provider: "agy".to_string(),
+            supports_resume: false,
+            features: vec![
+                MCP_STREAMABLE_HTTP_FEATURE.to_string(),
+                MCP_READ_ONLY_UNSUPPORTED_FEATURE.to_string(),
+            ],
+        };
+        assert!(hybrid.supports_mcp_for(false));
+        assert!(!hybrid.supports_mcp_for(true));
+
+        let no_mcp = Capabilities {
+            provider: "acp".to_string(),
+            supports_resume: false,
+            features: vec![MCP_READ_ONLY_UNSUPPORTED_FEATURE.to_string()],
+        };
+        assert!(!no_mcp.supports_mcp_for(false));
+        assert!(!no_mcp.supports_mcp_for(true));
+    }
 }

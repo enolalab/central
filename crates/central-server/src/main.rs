@@ -50,7 +50,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .build()
     {

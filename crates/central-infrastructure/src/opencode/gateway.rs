@@ -119,6 +119,7 @@ struct WireRoute {
 /// process that backs it. The process is supervised (identity-checked),
 /// so cancelling the session provably ends the process tree.
 struct ManagedSession {
+    preview: Option<crate::process::reply_preview::ReplyPreview>,
     session: SessionRef,
     identity: ProcessIdentity,
     profile: ResolvedProfile,
@@ -496,6 +497,17 @@ fn usage_note(message: &serde_json::Value) -> String {
 
 /// Completed assistant message: `time.completed` set. Streaming messages
 /// (null) are never terminal.
+fn message_text(message: &serde_json::Value) -> String {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn completed_id(message: &serde_json::Value) -> Option<&str> {
     if message.get("type").and_then(|v| v.as_str()) != Some("assistant") {
         return None;
@@ -567,6 +579,7 @@ impl AgentGateway for OpencodeGateway {
         self.state.lock().expect("gateway state").sessions.insert(
             attempt,
             ManagedSession {
+                preview: None,
                 session: session.clone(),
                 identity,
                 profile,
@@ -595,6 +608,28 @@ impl AgentGateway for OpencodeGateway {
             .map_err(into_dispatch);
         self.restore_transport(taken);
         outcome
+    }
+
+    fn enable_reply_preview(&self, session: &SessionRef) {
+        let mut state = self.state.lock().expect("gateway state");
+        if let Some(managed) = state
+            .sessions
+            .values_mut()
+            .find(|managed| &managed.session == session)
+        {
+            managed.preview = Some(Default::default());
+        }
+    }
+
+    fn reply_preview(&self, session: &SessionRef) -> Option<String> {
+        let state = self.state.lock().expect("gateway state");
+        state
+            .sessions
+            .values()
+            .find(|managed| &managed.session == session)?
+            .preview
+            .as_ref()?
+            .display()
     }
 
     async fn observe(&self, session: &SessionRef) -> Result<Vec<Observation>, AppError> {
@@ -638,6 +673,26 @@ impl AgentGateway for OpencodeGateway {
                             "reconcile-required: messages poll failed: {other}"
                         )),
                     })?;
+                if let Some(message) = messages.iter().rev().find(|message| {
+                    message["type"] == "assistant"
+                        && message
+                            .pointer("/time/completed")
+                            .is_none_or(|time| time.is_null())
+                        && message_model(message).is_some_and(|(provider, id)| {
+                            check_model_ref_match(&profile_model, provider.as_deref(), &id).is_ok()
+                        })
+                }) {
+                    if let Some(id) = message["id"].as_str() {
+                        let mut state = self.state.lock().expect("gateway state");
+                        if let Some(preview) = state
+                            .sessions
+                            .get_mut(&attempt_id)
+                            .and_then(|m| m.preview.as_mut())
+                        {
+                            preview.replace(id, &message_text(message));
+                        }
+                    }
+                }
                 for message in &messages {
                     let Some(id) = completed_id(message) else {
                         continue;
@@ -665,10 +720,32 @@ impl AgentGateway for OpencodeGateway {
                             format!(" error: {short}")
                         })
                         .unwrap_or_default();
+                    let observation_kind =
+                        match message.get("finish").and_then(|value| value.as_str()) {
+                            Some("stop" | "error" | "length" | "content-filter") => {
+                                "session.turn_completed"
+                            }
+                            _ => "session.message",
+                        };
+                    if message["finish"] == "stop" {
+                        let text = message_text(message);
+                        if !text.trim().is_empty() {
+                            observations.push(Observation {
+                                attempt_id,
+                                provider_epoch: epoch.clone(),
+                                dedup_key: format!("assistant.reply:{server}:{id}"),
+                                outcome: None,
+                                detail: crate::codex::wire::sanitize_text(&text)
+                                    .chars()
+                                    .take(65_536)
+                                    .collect(),
+                            });
+                        }
+                    }
                     observations.push(Observation {
                         attempt_id,
                         provider_epoch: epoch.clone(),
-                        dedup_key: format!("session.message:{server}:{id}"),
+                        dedup_key: format!("{observation_kind}:{server}:{id}"),
                         outcome: None,
                         detail: format!(
                             "turn completed{} ({}){server_error}",

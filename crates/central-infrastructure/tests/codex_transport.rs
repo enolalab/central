@@ -137,13 +137,30 @@ async fn downgraded_or_missing_sandbox_never_starts_a_turn() {
             ))
         }
     }
-    for (sandbox, resume, fail_termination) in [
-        (Some(json!({"type":"readOnly"})), false, false),
-        (Some(json!({"type":"dangerFullAccess"})), false, false),
-        (None, false, false),
-        (Some(json!({"type":"readOnly"})), true, false),
-        (None, true, false),
-        (Some(json!({"type":"readOnly"})), false, true),
+    for (sandbox, resume, fail_termination, workspace_read_only) in [
+        (Some(json!({"type":"readOnly"})), false, false, false),
+        (
+            Some(json!({"type":"dangerFullAccess"})),
+            false,
+            false,
+            false,
+        ),
+        (None, false, false, false),
+        (Some(json!({"type":"readOnly"})), true, false, false),
+        (None, true, false, false),
+        (Some(json!({"type":"readOnly"})), false, true, false),
+        (
+            Some(json!({"type":"workspaceWrite","networkAccess":false})),
+            false,
+            false,
+            true,
+        ),
+        (
+            Some(json!({"type":"readOnly","networkAccess":true})),
+            false,
+            false,
+            true,
+        ),
     ] {
         let peer = Arc::new(PolicyPeer(Mutex::new(None)));
         let process = Arc::new(PolicySupervisor {
@@ -161,14 +178,16 @@ async fn downgraded_or_missing_sandbox_never_starts_a_turn() {
         .with_piped(peer.clone());
         let session = gateway
             .open(OpenSession {
+                workspace_read_only,
                 attempt_id: AttemptId::from_u128(77),
                 profile: profile(),
-                workspace: "/tmp/fixture".into(),
+                workspace: std::env::current_dir().unwrap().to_str().unwrap().into(),
                 resume_from: resume.then(|| SessionRef {
                     provider: "codex".into(),
                     instance_epoch: "old-epoch".into(),
                     thread_id: "old-thread".into(),
                 }),
+                mcp_endpoint: None,
             })
             .await
             .unwrap();
@@ -197,6 +216,12 @@ async fn downgraded_or_missing_sandbox_never_starts_a_turn() {
             let mut result = json!({"model":"gpt-6-luna","thread":{"id":"server-thread","cliVersion":"0.167.1"}});
             if let Some(policy) = sandbox {
                 result["sandbox"] = policy;
+            }
+            if workspace_read_only {
+                assert_eq!(request["params"]["sandbox"], "read-only");
+                assert_eq!(request["params"]["approvalPolicy"], "never");
+                result["approvalPolicy"] = json!("never");
+                result["cwd"] = request["params"]["cwd"].clone();
             }
             write
                 .write_all(format!("{}\n", json!({"id":request["id"],"result":result})).as_bytes())
@@ -796,10 +821,12 @@ async fn buffered_events_drain_to_bound_observations() {
     let gateway = CodexGateway::new(Arc::new(OpeningSupervisor), CodexConfig::default());
     let session = gateway
         .open(OpenSession {
+            workspace_read_only: false,
             attempt_id: AttemptId::from_u128(42),
             profile: profile(),
             workspace: "C:\\fixture\\workspace".to_string(),
             resume_from: None,
+            mcp_endpoint: None,
         })
         .await
         .expect("open registers the attempt binding");
@@ -1055,10 +1082,12 @@ async fn attached_transport_speaks_verified_protocol() {
 
     let session = gateway
         .open(OpenSession {
+            workspace_read_only: false,
             attempt_id: AttemptId::from_u128(42),
             profile: profile(),
             workspace: "/tmp/e2e".to_string(),
             resume_from: None,
+            mcp_endpoint: None,
         })
         .await
         .expect("open attaches pipes");

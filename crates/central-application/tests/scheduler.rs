@@ -1736,7 +1736,7 @@ async fn tick_auto_observes_live_attempts_and_drains_requests() {
             },
             kind: InboxKind::Approval,
             preview: "shell [echo hi]".to_string(),
-            preview_hash: ContentHash::from_hex(&"ab".repeat(32)),
+            preview_hash: ContentHash::from_hex("ab".repeat(32)),
             attempt_id: Some(attempt),
             is_secret: false,
         });

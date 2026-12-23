@@ -171,6 +171,16 @@ pub fn observation_matches_entry(observation: &Observation, entry: &InboxEntry) 
     if entry.epoch != observation.provider_epoch {
         return false;
     }
+    if entry.epoch.starts_with("acp-v1-") {
+        let Some(correlation) = observation.dedup_key.strip_prefix("acp/permission:") else {
+            return false;
+        };
+        return serde_json::from_str::<[String; 3]>(correlation).is_ok_and(
+            |[turn, item, request]| {
+                turn == entry.turn_id && item == entry.item_id && request == entry.request_id
+            },
+        );
+    }
     !entry.item_id.is_empty() && observation.dedup_key.contains(&entry.item_id)
 }
 

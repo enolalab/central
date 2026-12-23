@@ -450,10 +450,12 @@ async fn gateway_open_spawns_owned_process_and_cancel_kills_it() {
     let attempt_id = AttemptId::from_u128(0xC10);
     let session = gateway
         .open(OpenSession {
+            workspace_read_only: false,
             attempt_id,
             profile: personal_profile(),
             workspace: "fixture-scratch".to_string(),
             resume_from: None,
+            mcp_endpoint: None,
         })
         .await
         .expect("open spawns the owned helper process");
@@ -531,4 +533,83 @@ async fn installed_cli_stdio_smoke() {
     );
     println!("initialize ok (no inference performed)");
     child.kill().await.ok();
+}
+
+#[cfg(unix)]
+fn unix_pid_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks process existence without sending a signal.
+    unsafe { kill(pid, 0) == 0 }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminate_kills_unix_process_group_descendants() {
+    use central_infrastructure::process::PipedSpawner;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let supervisor = OwnedProcessSupervisor::new();
+    let (identity, stdio) = supervisor
+        .spawn_piped(&ProcessSpec {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 120 & echo $!; wait".to_string()],
+            working_dir: None,
+            env: Vec::new(),
+        })
+        .await
+        .expect("spawn parent shell with grandchild");
+    let mut lines = BufReader::new(stdio.stdout).lines();
+    let grandchild_line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("grandchild pid within budget")
+        .expect("read grandchild line")
+        .expect("grandchild line present");
+    let grandchild_pid: u32 = grandchild_line.trim().parse().expect("numeric pid");
+    assert!(
+        unix_pid_alive(grandchild_pid),
+        "grandchild {grandchild_pid} should be alive before terminate"
+    );
+
+    let report = supervisor
+        .terminate_detailed(&identity)
+        .await
+        .expect("terminate");
+    assert!(report.killed);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while unix_pid_alive(grandchild_pid) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !unix_pid_alive(grandchild_pid),
+        "grandchild {grandchild_pid} leaked after terminate_detailed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn drop_kills_live_unix_children() {
+    let pid = {
+        let supervisor = OwnedProcessSupervisor::new();
+        let identity = supervisor
+            .spawn(&sleeper_spec())
+            .await
+            .expect("spawn sleeper");
+        assert!(unix_pid_alive(identity.pid));
+        identity.pid
+    };
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while unix_pid_alive(pid) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !unix_pid_alive(pid),
+        "child {pid} leaked after supervisor Drop"
+    );
 }

@@ -289,6 +289,36 @@ impl GitWorkspaceManager {
         self.seal(&workspace).await
     }
 
+    /// Check whether a live or sealed git worktree for `attempt_id` has
+    /// dirty tracked-source changes. Returns `Ok(false)` when no git
+    /// worktree exists (e.g. scratch-only attempts).
+    pub async fn has_dirty_worktree_for_attempt(
+        &self,
+        attempt_id: AttemptId,
+    ) -> Result<bool, AppError> {
+        let worktree = {
+            let live = Self::lock(&self.live)?;
+            if let Some(entry) = live.get(&attempt_id) {
+                Some(entry.worktree.clone())
+            } else {
+                drop(live);
+                let sealed = Self::lock(&self.sealed)?;
+                sealed
+                    .values()
+                    .find(|entry| entry.attempt_id == attempt_id)
+                    .map(|entry| entry.worktree.clone())
+            }
+        };
+        let Some(worktree) = worktree else {
+            return Ok(false);
+        };
+        if !worktree.is_dir() {
+            return Ok(false);
+        }
+        let dirty = self.git.porcelain_status(&worktree).await?;
+        Ok(!dirty.is_empty())
+    }
+
     fn intent_path(&self, run: RunId, ref_name: &str) -> PathBuf {
         let safe_ref: String = ref_name
             .chars()

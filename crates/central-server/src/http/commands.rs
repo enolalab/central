@@ -71,6 +71,8 @@ fn authorize_command(
         | Command::NoteFallback { .. }
         | Command::RecordExternalRequest { .. }
         | Command::RecordObservation { .. }
+        | Command::QueueLeaderDiscussion { .. }
+        | Command::CompleteLeaderDiscussion { .. }
         | Command::RecordExternalChange { .. }
         | Command::UpdateAttemptFootprint { .. }
         | Command::RecordDriftReverification { .. }

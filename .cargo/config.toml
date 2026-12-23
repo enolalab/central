@@ -1,0 +1,4 @@
+# Bound concurrent compiler/linker jobs so linking bundled DuckDB across
+# workspace targets never spikes RAM into OOM on high-core-count machines.
+[build]
+jobs = 4

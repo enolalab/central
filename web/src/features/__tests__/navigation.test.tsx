@@ -224,7 +224,7 @@ describe('Navigation shell', () => {
 
     await waitFor(() => {
       expect(screen.getByText('Repos (2)')).toBeInTheDocument();
-      expect(screen.getByText(/Leader Alpha · đọc mã ✓/)).toBeInTheDocument();
+      expect(screen.getByText(/Leader Alpha · workspace ✓/)).toBeInTheDocument();
     });
 
     // Alpha is initially selected with Run #1 active; run history is expanded.
@@ -254,7 +254,7 @@ describe('Navigation shell', () => {
     await userEvent.click(screen.getByTitle('/repos/beta'));
     expect(screen.getByTestId('selectedRepo')).toHaveTextContent('/repos/beta');
     await waitFor(() => {
-      expect(screen.getByText(/Leader Beta · không đọc mã/)).toBeInTheDocument();
+      expect(screen.getByText(/Leader Beta · ngoài workspace/)).toBeInTheDocument();
     });
   });
 
@@ -320,7 +320,7 @@ describe('Navigation shell', () => {
 
     await waitFor(() => {
       expect(screen.getByText(/Leader: Leader One/)).toBeInTheDocument();
-      expect(screen.getByText('✓ đọc mã')).toBeInTheDocument();
+      expect(screen.getByText('✓ workspace')).toBeInTheDocument();
     });
 
     // Breadcrumb & badges.

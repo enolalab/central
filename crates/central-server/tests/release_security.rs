@@ -295,3 +295,141 @@ fn healthz_stays_minimal() {
     assert!(!lowered.contains("token"), "health leaks token: {body}");
     assert!(!lowered.contains("secret"), "health leaks secret: {body}");
 }
+
+#[test]
+fn agy_provider_settings_and_model_efforts_are_served() {
+    let dir = state_dir("sec-agy-provider");
+    let config = serde_json::json!({
+        "binary": env!("CARGO_BIN_EXE_central-server"),
+        "cli_version": "1.6.2",
+        "surveyed_models": ["gemini-4-neon"],
+        "sandbox": false,
+    });
+    std::fs::write(dir.join("agy.json"), config.to_string()).expect("write agy.json");
+    std::fs::write(
+        dir.join("model-catalog.json"),
+        r#"{"agy":["gemini-4-neon","gemini-pro-orchestrator-neon"]}"#,
+    )
+    .expect("write catalog");
+    std::fs::write(
+        dir.join("agy-model-efforts.json"),
+        r#"{"gemini-4-neon":{"values":["low","high"],"default":"high"},"gemini-pro-orchestrator-neon":{"values":[],"default":null}}"#,
+    )
+    .expect("write agy efforts");
+
+    let server = start_server_in(&dir, false);
+    let owner = server.token();
+
+    let (status, body) = http("GET", &server.addr, "/app/models", Some(&owner), None, &[]);
+    assert_eq!(status, 200, "{body}");
+    let models: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let agy_models = models["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["provider"] == "agy")
+        .expect("agy models item");
+    assert_eq!(
+        agy_models["models"],
+        serde_json::json!(["gemini-4-neon", "gemini-pro-orchestrator-neon"])
+    );
+    assert_eq!(
+        agy_models["reasoning_efforts"]["gemini-4-neon"]["values"],
+        serde_json::json!(["low", "high"])
+    );
+    assert_eq!(
+        agy_models["reasoning_efforts"]["gemini-pro-orchestrator-neon"]["values"],
+        serde_json::json!([])
+    );
+
+    let (status, body) = http(
+        "GET",
+        &server.addr,
+        "/app/provider-settings",
+        Some(&owner),
+        None,
+        &[],
+    );
+    assert_eq!(status, 200, "{body}");
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let agy = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["provider"] == "agy")
+        .expect("agy provider setting");
+    assert_eq!(agy["active"], true);
+    assert_eq!(agy["cli_version"], "1.6.2");
+
+    let bad = serde_json::json!({
+        "provider": "agy",
+        "cli_version": "999.0.0",
+        "models": ["gemini-4-neon"],
+        "revision": agy["revision"],
+    });
+    let (status, _) = http(
+        "POST",
+        &server.addr,
+        "/app/provider-settings",
+        Some(&owner),
+        Some(&bad.to_string()),
+        &[],
+    );
+    assert_eq!(status, 400);
+
+    let good = serde_json::json!({
+        "provider": "agy",
+        "cli_version": "1.6.2",
+        "models": ["gemini-4-neon", "gemini-4-hydrogen"],
+        "enable_catalog_models": false,
+        "revision": agy["revision"],
+    });
+    let (status, resp) = http(
+        "POST",
+        &server.addr,
+        "/app/provider-settings",
+        Some(&owner),
+        Some(&good.to_string()),
+        &[],
+    );
+    assert_eq!(status, 200, "{resp}");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("agy.json")).unwrap()).unwrap();
+    assert_eq!(saved["sandbox"], false);
+    assert_eq!(saved["enable_catalog_models"], false);
+    assert_eq!(
+        saved["surveyed_models"],
+        serde_json::json!(["gemini-4-neon", "gemini-4-hydrogen"])
+    );
+}
+
+#[test]
+fn fs_browse_is_owner_only_and_detects_git_repos() {
+    let dir = state_dir("sec-fs-browse");
+    let browse_root = dir.join("browse-root");
+    let repo_dir = browse_root.join("my-git-repo");
+    let plain_dir = browse_root.join("plain-folder");
+    std::fs::create_dir_all(repo_dir.join(".git")).expect("create git dir");
+    std::fs::create_dir_all(&plain_dir).expect("create plain dir");
+
+    let server = start_server_in(&dir, false);
+    let owner = server.token();
+
+    let encoded_root = browse_root.to_string_lossy().to_string();
+    let path_q = format!("/app/fs/browse?path={encoded_root}");
+
+    let (status, _) = http("GET", &server.addr, &path_q, None, None, &[]);
+    assert_eq!(status, 401, "missing token must be rejected");
+    let (status, _) = http("GET", &server.addr, &path_q, Some("wrong-token"), None, &[]);
+    assert_eq!(status, 401, "invalid token must be rejected");
+
+    let (status, body) = http("GET", &server.addr, &path_q, Some(&owner), None, &[]);
+    assert_eq!(status, 200, "owner browse: {body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let entries = parsed["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["name"], "my-git-repo");
+    assert_eq!(entries[0]["is_git"], true);
+    assert_eq!(entries[1]["name"], "plain-folder");
+    assert_eq!(entries[1]["is_git"], false);
+}

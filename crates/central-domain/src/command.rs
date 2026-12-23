@@ -336,6 +336,8 @@ pub enum Command {
         attempt: AttemptId,
         reply: Option<String>,
         proposal: Option<PlanDocumentV1>,
+        #[serde(default)]
+        committed_proposal: Option<PlanHash>,
         error: Option<String>,
     },
     /// Record an observed external repository change and reclassify all

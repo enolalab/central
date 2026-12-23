@@ -23,6 +23,12 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Start Central if needed and open its local workspace in a browser.
+    LocalWeb {
+        /// Loopback address to use when starting a daemon.
+        #[arg(long, default_value = "127.0.0.1:8765")]
+        listen: String,
+    },
     /// Manage the owning daemon process.
     Daemon {
         #[command(subcommand)]

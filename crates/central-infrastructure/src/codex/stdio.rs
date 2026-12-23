@@ -214,7 +214,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RpcClient<S> {
     }
 
     /// Read and classify the next frame.
-    async fn read_frame(&mut self) -> Result<Option<IncomingFrame>, RpcError> {
+    pub(crate) async fn read_frame(&mut self) -> Result<Option<IncomingFrame>, RpcError> {
         match self.read_line().await? {
             None => Ok(None),
             Some(line) => parse_frame(&line).map(Some),

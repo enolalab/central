@@ -28,7 +28,7 @@ use crate::contracts::{AppError, DispatchSummary, SessionRef};
 use crate::dispatcher::Dispatcher;
 use crate::fallback::FallbackOverrides;
 use crate::inbox::SecretVault;
-use crate::ports::{AgentGateway, Clock, IdSource, Store, WorldObserver};
+use crate::ports::{AgentGateway, Clock, IdSource, McpBridgeHost, Store, WorldObserver};
 use crate::Runtime;
 
 /// Resolves the frozen profile an attempt dispatches with. The scheduler
@@ -122,6 +122,7 @@ pub struct Scheduler {
     actor: Actor,
     secrets: Arc<SecretVault>,
     workspace: Option<Arc<dyn crate::ports::workspace::WorkspaceManager>>,
+    mcp_host: Option<Arc<dyn McpBridgeHost>>,
     world_observer: Option<Arc<dyn WorldObserver>>,
     drift_urgent: Option<Arc<AtomicBool>>,
     scan_notify: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -149,6 +150,7 @@ impl Scheduler {
             actor,
             secrets: Arc::new(SecretVault::new()),
             workspace: None,
+            mcp_host: None,
             world_observer: None,
             drift_urgent: None,
             scan_notify: None,
@@ -173,6 +175,11 @@ impl Scheduler {
         manager: Option<Arc<dyn crate::ports::workspace::WorkspaceManager>>,
     ) -> Self {
         self.workspace = manager;
+        self
+    }
+
+    pub fn with_mcp_host(mut self, mcp_host: Option<Arc<dyn McpBridgeHost>>) -> Self {
+        self.mcp_host = mcp_host;
         self
     }
 
@@ -250,6 +257,7 @@ impl Scheduler {
         .with_max_parallel(self.config.max_parallel)
         .with_attempt_scratch_root(self.config.attempt_scratch_root.clone())
         .with_workspace_manager(self.workspace.clone())
+        .with_mcp_host(self.mcp_host.clone())
         .with_world_observer(self.world_observer.clone())
         .with_drift_urgent(self.drift_urgent.clone())
         .with_scan_notify(self.scan_notify.clone())
@@ -397,7 +405,7 @@ impl Scheduler {
         // terminal, and a failed poll is tick-local — the attempt keeps
         // its status, so UnknownOutcome still needs an explicit
         // reconcile to prove.
-        self.observe_live_attempts(run_id).await;
+        self.observe_live_attempts(run_id, false).await;
 
         Ok(report)
     }
@@ -408,7 +416,12 @@ impl Scheduler {
     /// is swallowed tick-locally. Attempts without a session (queued,
     /// not yet dispatched) and non-running attempts are skipped:
     /// there is nothing to poll and nothing to conclude.
-    async fn observe_live_attempts(&self, run_id: RunId) {
+    /// Poll only the active leader conversation between normal DAG ticks.
+    pub async fn observe_leader_preview(&self, run_id: RunId) {
+        self.observe_live_attempts(run_id, true).await;
+    }
+
+    async fn observe_live_attempts(&self, run_id: RunId, discussions_only: bool) {
         let Ok(Some(state)) = self.store.load(run_id).await else {
             return;
         };
@@ -417,12 +430,34 @@ impl Scheduler {
         }
         let runtime = self.runtime_for(run_id);
         for attempt in state.attempts.values() {
-            if !matches!(attempt.status, AttemptStatus::Running) {
+            let discussion = state
+                .leader_discussion
+                .iter()
+                .any(|turn| turn.attempt == attempt.id);
+            if discussions_only && !discussion {
                 continue;
             }
             let Some(binding) = state.attempt_sessions.get(&attempt.id) else {
                 continue;
             };
+            let awaiting_acp_reply = binding.instance_epoch.starts_with("acp-v1-")
+                && matches!(
+                    attempt.status,
+                    AttemptStatus::WaitingForApproval | AttemptStatus::WaitingForInput
+                );
+            if attempt.status != AttemptStatus::Running && !awaiting_acp_reply {
+                if let Some(host) = &self.mcp_host {
+                    if matches!(
+                        attempt.status,
+                        AttemptStatus::Completed
+                            | AttemptStatus::Failed
+                            | AttemptStatus::Cancelled
+                    ) {
+                        host.revoke_attempt(attempt.id);
+                    }
+                }
+                continue;
+            }
             let session = SessionRef {
                 provider: binding.provider.clone(),
                 instance_epoch: binding.instance_epoch.clone(),
@@ -453,8 +488,32 @@ impl Scheduler {
                     let _ = runtime.execute(self.actor.clone(), envelope).await;
                 }
             }
+            let turn_observations = state
+                .observations
+                .iter()
+                .filter(|observation| observation.attempt_id == attempt.id);
+            let mut terminal = turn_observations
+                .clone()
+                .any(|observation| terminal_observation(&observation.dedup_key));
+            let mut failed = turn_observations
+                .clone()
+                .any(|observation| observation.dedup_key.starts_with("turn/failed:"));
+            let mut assistant_reply = state
+                .observations
+                .iter()
+                .rev()
+                .filter(|observation| observation.attempt_id == attempt.id)
+                .find_map(|observation| observation.assistant_reply().map(str::to_owned));
             if let Ok(observations) = self.agent.observe(&session).await {
                 for observation in &observations {
+                    if observation.attempt_id != attempt.id {
+                        continue;
+                    }
+                    terminal |= terminal_observation(&observation.dedup_key);
+                    failed |= observation.dedup_key.starts_with("turn/failed:");
+                    if let Some(text) = observation.assistant_reply() {
+                        assistant_reply = Some(text.to_owned());
+                    }
                     let envelope = CommandEnvelope {
                         id: self.ids.next_command_id(),
                         expected_revision: None,
@@ -465,6 +524,87 @@ impl Scheduler {
                     let _ = runtime.execute(self.actor.clone(), envelope).await;
                 }
             }
+            if (terminal || failed) && discussion {
+                let committed_proposal = self
+                    .mcp_host
+                    .as_ref()
+                    .and_then(|host| host.proposal_committed_for_attempt(attempt.id));
+                if self.config.attempt_scratch_root.is_some()
+                    || assistant_reply.is_some()
+                    || committed_proposal.is_some()
+                    || failed
+                {
+                    let result = match (failed, assistant_reply.as_deref()) {
+                        (true, _) => Err(AppError::Capability(
+                            "Leader không hoàn tất lượt ACP.".into(),
+                        )),
+                        (false, Some(text)) => crate::discussion::parse_model_reply(text).map(Some),
+                        (false, None) => match &self.config.attempt_scratch_root {
+                            Some(root) => crate::discussion::read_reply(root, run_id, attempt.id),
+                            None => Ok(None),
+                        },
+                    };
+                    let (reply, mut proposal, error) = match result {
+                        Ok(Some(reply)) => (Some(reply.message), reply.proposal, None),
+                        Ok(None) if committed_proposal.is_some() => (
+                            Some("Đã đề xuất kế hoạch qua MCP. Vui lòng xem xét và phê duyệt theo hash kế hoạch.".into()),
+                            None,
+                            None,
+                        ),
+                        Ok(None) => (
+                            None,
+                            None,
+                            Some("Leader đã kết thúc lượt nhưng chưa gửi phản hồi. Bạn có thể gửi lại.".into()),
+                        ),
+                        Err(error) => (assistant_reply, None, Some(error.to_string())),
+                    };
+                    if let (Some(committed_hash), Some(doc)) = (&committed_proposal, &proposal) {
+                        if central_domain::plan_hash(doc) == *committed_hash {
+                            proposal = None;
+                        }
+                    }
+                    let envelope = CommandEnvelope {
+                        id: self.ids.next_command_id(),
+                        expected_revision: None,
+                        command: Command::CompleteLeaderDiscussion {
+                            attempt: attempt.id,
+                            reply: reply.clone(),
+                            proposal,
+                            committed_proposal: committed_proposal.clone(),
+                            error,
+                        },
+                    };
+                    if let Err(AppError::Validation(error)) =
+                        runtime.execute(self.actor.clone(), envelope).await
+                    {
+                        let _ = runtime
+                            .execute(
+                                self.actor.clone(),
+                                CommandEnvelope {
+                                    id: self.ids.next_command_id(),
+                                    expected_revision: None,
+                                    command: Command::CompleteLeaderDiscussion {
+                                        attempt: attempt.id,
+                                        reply,
+                                        proposal: None,
+                                        committed_proposal,
+                                        error: Some(error),
+                                    },
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+            if terminal || failed {
+                if let Some(host) = &self.mcp_host {
+                    host.revoke_attempt(attempt.id);
+                }
+            }
         }
     }
+}
+
+fn terminal_observation(key: &str) -> bool {
+    key.starts_with("turn/completed:") || key.starts_with("session.turn_completed:")
 }

@@ -346,7 +346,7 @@
   },
   "/v1/runs/{id}/inbox/answer": {
    "post": {
-    "summary": "Answer one question with exactly one of message or secret. Secrets are memory-only and never persisted. Owner or control only.",
+    "summary": "Answer one question with exactly one of message, secret or action. ACP text forms accept action values decline and cancel. Secrets are memory-only and never persisted. Owner or control only.",
     "security": [
      {
       "bearer": []

@@ -6,7 +6,9 @@
 //! them from stdin.
 
 use std::io::Read;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use central_domain::{
@@ -38,6 +40,7 @@ pub fn execute(cli: Cli) -> i32 {
     let state_dir = resolve_state_dir(cli.state_dir.clone());
     match &cli.command {
         Commands::Daemon { command } => daemon(&state_dir, command),
+        Commands::LocalWeb { listen } => local_web(&state_dir, listen),
         Commands::Meta => meta(&state_dir),
         Commands::Init { goal, repository } => {
             let client = match client(&state_dir) {
@@ -963,88 +966,7 @@ fn maintenance(state_dir: &Path, command: &MaintenanceCommands) -> i32 {
 fn daemon(state_dir: &Path, command: &DaemonCommands) -> i32 {
     match command {
         DaemonCommands::Start { listen, fake_agent } => {
-            if let Some(info) = read_server_info(state_dir) {
-                if health_ok(&info.addr) {
-                    print_json(&serde_json::json!({
-                        "status": "already-running",
-                        "addr": info.addr,
-                        "pid": info.pid,
-                    }));
-                    return ALREADY_RUNNING_EXIT_CODE;
-                }
-            }
-            let server_exe = match sibling_server_exe() {
-                Ok(path) => path,
-                Err(message) => return fail(&message),
-            };
-            if let Err(error) = std::fs::create_dir_all(state_dir) {
-                return fail(&format!("cannot create state dir: {error}"));
-            }
-            let mut args = vec![
-                "--state-dir".to_string(),
-                state_dir.to_string_lossy().to_string(),
-                "--listen".to_string(),
-                listen.clone(),
-            ];
-            if *fake_agent {
-                args.push("--fake-agent".to_string());
-            }
-            let log_path = state_dir.join("daemon.log");
-            let detached = match spawn_detached(&server_exe, &args, &log_path) {
-                Ok(detached) => detached,
-                Err(error) => return fail(&format!("cannot spawn daemon: {error}")),
-            };
-            if let DetachPlacement::JoinedParentJob(reason) = &detached.placement {
-                eprintln!("warning: daemon runs in the inherited job ({reason})");
-            }
-            let mut child = detached.child;
-            let child_pid = child.id();
-            let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                if let Ok(Some(status)) = child.try_wait() {
-                    let code = status.code().unwrap_or(2);
-                    if code == ALREADY_RUNNING_EXIT_CODE {
-                        print_json(&serde_json::json!({ "status": "already-running" }));
-                        return ALREADY_RUNNING_EXIT_CODE;
-                    }
-                    return fail(&format!(
-                        "daemon exited with code {code}; see {}",
-                        log_path.display()
-                    ));
-                }
-                if let Some(info) = read_server_info(state_dir) {
-                    if info.pid == child_pid && health_ok(&info.addr) {
-                        let job = match &detached.placement {
-                            DetachPlacement::EscapedJob => "escaped",
-                            DetachPlacement::JoinedParentJob(_) => "inherited",
-                        };
-                        print_json(&serde_json::json!({
-                            "status": "started",
-                            "addr": info.addr,
-                            "pid": info.pid,
-                            "fake_agent": info.fake_agent,
-                            "job": job,
-                        }));
-                        return 0;
-                    }
-                }
-                if Instant::now() > deadline {
-                    // Never abandon a half-started daemon: a process left
-                    // behind here holds the owner lock with no listener —
-                    // a zombie that blocks every later start with a
-                    // misleading already-running. Re-check once (it may
-                    // have become healthy since the last poll), then stop
-                    // our own child before reporting the failure.
-                    let healthy = read_server_info(state_dir)
-                        .is_some_and(|info| info.pid == child_pid && health_ok(&info.addr));
-                    if !healthy {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                    return fail("daemon did not become healthy in time; see daemon.log");
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            start_daemon(state_dir, listen, *fake_agent, true)
         }
         DaemonCommands::Status => match read_server_info(state_dir) {
             Some(info) if health_ok(&info.addr) => {
@@ -1090,6 +1012,190 @@ fn daemon(state_dir: &Path, command: &DaemonCommands) -> i32 {
                 Err(message) => fail(&message),
             }
         }
+    }
+}
+
+fn start_daemon(state_dir: &Path, listen: &str, fake_agent: bool, report: bool) -> i32 {
+    if let Some(info) = read_server_info(state_dir) {
+        if health_ok(&info.addr) {
+            if report {
+                print_json(&serde_json::json!({
+                "status": "already-running",
+                "addr": info.addr,
+                "pid": info.pid,
+                }));
+            }
+            return ALREADY_RUNNING_EXIT_CODE;
+        }
+    }
+    let server_exe = match sibling_server_exe() {
+        Ok(path) => path,
+        Err(message) => return fail(&message),
+    };
+    if let Err(error) = std::fs::create_dir_all(state_dir) {
+        return fail(&format!("cannot create state dir: {error}"));
+    }
+    let mut args = vec![
+        "--state-dir".to_string(),
+        state_dir.to_string_lossy().to_string(),
+        "--listen".to_string(),
+        listen.to_owned(),
+    ];
+    if fake_agent {
+        args.push("--fake-agent".to_string());
+    }
+    let log_path = state_dir.join("daemon.log");
+    let detached = match spawn_detached(&server_exe, &args, &log_path) {
+        Ok(detached) => detached,
+        Err(error) => return fail(&format!("cannot spawn daemon: {error}")),
+    };
+    if let DetachPlacement::JoinedParentJob(reason) = &detached.placement {
+        eprintln!("warning: daemon runs in the inherited job ({reason})");
+    }
+    let mut child = detached.child;
+    let child_pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let code = status.code().unwrap_or(2);
+            if code == ALREADY_RUNNING_EXIT_CODE {
+                if report {
+                    print_json(&serde_json::json!({ "status": "already-running" }));
+                }
+                return ALREADY_RUNNING_EXIT_CODE;
+            }
+            return fail(&format!(
+                "daemon exited with code {code}; see {}",
+                log_path.display()
+            ));
+        }
+        if let Some(info) = read_server_info(state_dir) {
+            if info.pid == child_pid && health_ok(&info.addr) {
+                if report {
+                    let job = match &detached.placement {
+                        DetachPlacement::EscapedJob => "escaped",
+                        DetachPlacement::JoinedParentJob(_) => "inherited",
+                    };
+                    print_json(&serde_json::json!({
+                        "status": "started",
+                        "addr": info.addr,
+                        "pid": info.pid,
+                        "fake_agent": info.fake_agent,
+                        "job": job,
+                    }));
+                }
+                return 0;
+            }
+        }
+        if Instant::now() > deadline {
+            // Never abandon a half-started daemon: a process left
+            // behind here holds the owner lock with no listener —
+            // a zombie that blocks every later start with a
+            // misleading already-running. Re-check once (it may
+            // have become healthy since the last poll), then stop
+            // our own child before reporting the failure.
+            let healthy = read_server_info(state_dir)
+                .is_some_and(|info| info.pid == child_pid && health_ok(&info.addr));
+            if !healthy {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return fail("daemon did not become healthy in time; see daemon.log");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn local_web(state_dir: &Path, listen: &str) -> i32 {
+    let code = start_daemon(state_dir, listen, false, false);
+    if code != 0 && code != ALREADY_RUNNING_EXIT_CODE {
+        return code;
+    }
+
+    // A concurrent launcher can win the daemon lock before publishing
+    // server.json. Give the owner time to write its listener address.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let addr = loop {
+        if let Some(addr) = read_server_info(state_dir)
+            .and_then(|info| info.addr.parse::<SocketAddr>().ok())
+            .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+        {
+            if health_ok(&addr.to_string()) {
+                break addr;
+            }
+        }
+        if Instant::now() >= deadline {
+            return fail("no healthy loopback daemon found; run central daemon status");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let url = format!("http://{addr}/app");
+    let browser_client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build();
+    let available = browser_client
+        .and_then(|client| client.get(&url).send())
+        .is_ok_and(|response| {
+            response.status().is_success()
+                && response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with("text/html"))
+        });
+    if !available {
+        return fail("the daemon does not serve /app; update central-server and restart it with central daemon shutdown followed by central local-web");
+    }
+
+    match open_browser(&url) {
+        Ok(()) => {
+            print_json(&serde_json::json!({ "status": "opening", "url": url }));
+            0
+        }
+        Err(error) => {
+            print_json(&serde_json::json!({ "status": "ready", "url": url }));
+            fail(&format!(
+                "could not launch the browser ({error}); open {url} manually"
+            ))
+        }
+    }
+}
+
+fn open_browser(url: &str) -> std::io::Result<()> {
+    let mut command = if cfg!(target_os = "windows") {
+        let mut command = ProcessCommand::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else if cfg!(target_os = "macos") {
+        ProcessCommand::new("open")
+    } else {
+        ProcessCommand::new("xdg-open")
+    };
+    let mut child = command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_millis(750);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!(
+                    "browser launcher exited with {status}"
+                )))
+            };
+        }
+        if Instant::now() >= deadline {
+            // Some launchers stay alive until their browser exits.
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 

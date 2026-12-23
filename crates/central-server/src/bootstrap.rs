@@ -10,12 +10,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use central_application::contracts::{
     AppError, CancelObservation, Capabilities, DispatchError, ExecutionRef, ExternalAnswer,
-    OpenSession, ReconcileEvidence, SendTurn, SessionRef, TurnRef,
+    OpenSession, ProcessSpec, ReconcileEvidence, SendTurn, SessionRef, TurnRef,
 };
 use central_application::ports::{AgentGateway, Clock, IdSource};
 use central_domain::{
     Actor, ActorId, CommandId, IntentId, Observation, ResolvedProfile, RunId, Timestamp,
 };
+use central_infrastructure::acp::gateway::AcpGateway;
+use central_infrastructure::acp::migration::MigratingGateway;
+use central_infrastructure::agy::{AgyConfig, AgyGateway};
 use central_infrastructure::muse::{MuseConfig, MuseGateway};
 use central_infrastructure::opencode::{OpencodeConfig, OpencodeGateway};
 use central_infrastructure::process::{DaemonError, OwnerLock};
@@ -40,6 +43,8 @@ pub struct DaemonConfig {
 ///   "surveyed_models": [...], "serve_args": ["serve"] }`).
 /// - opencode: `opencode.json` (`{ "binary": "opencode", "cli_version":
 ///   "2.2.7", "surveyed_models": [...] }`).
+/// - agy: `agy.json` (`{ "binary": "agy", "cli_version": "1.6.2",
+///   "surveyed_models": [...], "sandbox": false }`).
 ///
 /// Every field is validated before the gateway is built: the binary must
 /// resolve on `PATH`, the CLI version must pass the allowlist, and
@@ -73,6 +78,13 @@ fn configured_backends(state_dir: &Path) -> (BackendList, Vec<String>) {
         }
         None => notes.push(opencode_config_note(state_dir)),
     }
+    match load_agy_gateway(state_dir) {
+        Some(gateway) => {
+            backends.push(("agy".to_string(), gateway));
+            notes.push("agy gateway configured".to_string());
+        }
+        None => notes.push(agy_config_note(state_dir)),
+    }
     (backends, notes)
 }
 
@@ -98,6 +110,146 @@ fn opencode_config_note(state_dir: &Path) -> String {
         return "no opencode.json: opencode provider not configured".to_string();
     }
     "opencode.json invalid (bad JSON, binary not on PATH, or version not allowlisted): ignoring opencode config".to_string()
+}
+
+fn agy_config_note(state_dir: &Path) -> String {
+    let path = state_dir.join("agy.json");
+    if std::fs::read_to_string(&path).is_err() {
+        return "no agy.json: agy provider not configured".to_string();
+    }
+    "agy.json invalid (bad JSON, binary not on PATH, version not allowlisted, or non-boolean sandbox): ignoring agy config".to_string()
+}
+
+pub(crate) fn read_agy_model_efforts(state_dir: &Path) -> HashMap<String, Vec<String>> {
+    let path = state_dir.join("agy-model-efforts.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let map = match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text) {
+        Ok(map) => map,
+        Err(err) => {
+            eprintln!(
+                "central-server: gateway: warning: failed to parse {}: {err}",
+                path.display()
+            );
+            return HashMap::new();
+        }
+    };
+    map.into_iter()
+        .filter_map(|(model, entry)| {
+            let values = entry["values"]
+                .as_array()?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            Some((model, values))
+        })
+        .collect()
+}
+
+fn load_agy_gateway(state_dir: &Path) -> Option<Arc<dyn AgentGateway>> {
+    let text = std::fs::read_to_string(state_dir.join("agy.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let binary = value["binary"].as_str().unwrap_or("agy");
+    let binary_path = find_on_path(binary)?;
+    let binary_path = std::fs::canonicalize(&binary_path).ok()?;
+    if !binary_path.is_absolute() {
+        return None;
+    }
+    let cli_version = value["cli_version"]
+        .as_str()
+        .unwrap_or(central_infrastructure::agy::SUPPORTED_CLI_VERSION);
+    let version_ok = central_infrastructure::agy::parse_cli_version(cli_version)
+        .map(|parsed| central_infrastructure::agy::check_supported_version(&parsed).is_ok())
+        .unwrap_or(false);
+    if !version_ok {
+        return None;
+    }
+    let sandbox = match value.get("sandbox") {
+        None => false,
+        Some(flag) => flag.as_bool()?,
+    };
+    let config = AgyConfig {
+        binary: binary_path.to_str()?.to_owned(),
+        cli_version: cli_version.to_string(),
+        surveyed_models: enabled_models(state_dir, "agy", &value),
+        model_efforts: read_agy_model_efforts(state_dir),
+        sandbox,
+    };
+    let supervisor = Arc::new(central_infrastructure::process::OwnedProcessSupervisor::new());
+    Some(Arc::new(AgyGateway::new(
+        config,
+        supervisor.clone(),
+        supervisor,
+    )))
+}
+
+fn load_acp_gateway(
+    state_dir: &Path,
+    provider: &str,
+    native_binary: &str,
+    value: &serde_json::Value,
+) -> Option<Arc<dyn AgentGateway>> {
+    let (program, args, env) = if provider == "codex" {
+        let adapter = find_on_path(value["acp_binary"].as_str().unwrap_or("codex-acp"))?;
+        let native = find_on_path(native_binary)?;
+        let mut config = serde_json::json!({
+            "features": { "hooks": false, "plugins": false, "request_permissions_tool": false },
+            "mcp_servers": {},
+            "allow_login_shell": false,
+        });
+        if let Some(mode) = value["windows_sandbox"].as_str() {
+            config["windows"] = serde_json::json!({"sandbox": mode});
+        }
+        (
+            adapter.to_str()?.to_owned(),
+            Vec::new(),
+            vec![
+                ("CODEX_PATH".into(), native.to_str()?.to_owned()),
+                ("CODEX_CONFIG".into(), config.to_string()),
+            ],
+        )
+    } else {
+        (
+            find_on_path(native_binary)?.to_str()?.to_owned(),
+            vec!["acp".into()],
+            Vec::new(),
+        )
+    };
+    let supervisor = Arc::new(central_infrastructure::process::OwnedProcessSupervisor::new());
+    Some(Arc::new(AcpGateway::new(
+        provider.into(),
+        ProcessSpec {
+            program,
+            args,
+            working_dir: None,
+            env,
+        },
+        enabled_models(state_dir, provider, value),
+        supervisor.clone(),
+        supervisor,
+    )))
+}
+
+fn select_transport(
+    state_dir: &Path,
+    provider: &str,
+    binary: &str,
+    value: &serde_json::Value,
+    native: Arc<dyn AgentGateway>,
+) -> Option<Arc<dyn AgentGateway>> {
+    match value.get("transport").and_then(serde_json::Value::as_str) {
+        None | Some("native") => Some(native),
+        Some("acp") => {
+            let acp = load_acp_gateway(state_dir, provider, binary, value)?;
+            eprintln!("central-server: gateway: {provider} uses ACP v1 for new sessions");
+            Some(Arc::new(MigratingGateway::new(acp, native)))
+        }
+        Some(_) => None,
+    }
 }
 
 fn load_opencode_gateway(state_dir: &Path) -> Option<Arc<dyn AgentGateway>> {
@@ -135,7 +287,7 @@ fn load_opencode_gateway(state_dir: &Path) -> Option<Arc<dyn AgentGateway>> {
         config,
     )
     .with_piped(supervisor as Arc<dyn central_infrastructure::process::PipedSpawner>);
-    Some(Arc::new(gateway))
+    select_transport(state_dir, "opencode", binary, &value, Arc::new(gateway))
 }
 
 pub(crate) fn read_model_catalog(state_dir: &Path) -> BTreeMap<String, BTreeSet<String>> {
@@ -197,7 +349,7 @@ fn load_codex_gateway(state_dir: &Path) -> Option<Arc<dyn AgentGateway>> {
         config,
     )
     .with_piped(supervisor as Arc<dyn central_infrastructure::process::PipedSpawner>);
-    Some(Arc::new(gateway))
+    select_transport(state_dir, "codex", binary, &value, Arc::new(gateway))
 }
 
 fn load_muse_gateway(state_dir: &Path) -> Option<Arc<dyn AgentGateway>> {
@@ -241,7 +393,7 @@ fn load_muse_gateway(state_dir: &Path) -> Option<Arc<dyn AgentGateway>> {
         config,
     )
     .with_piped(supervisor as Arc<dyn central_infrastructure::process::PipedSpawner>);
-    Some(Arc::new(gateway))
+    select_transport(state_dir, "muse", binary, &value, Arc::new(gateway))
 }
 
 /// Fan-out over the configured harness backends. Every method routes on
@@ -320,6 +472,16 @@ impl AgentGateway for RouterGateway {
             .map_err(|error| DispatchError::Rejected(error.to_string()))?
             .send(request)
             .await
+    }
+
+    fn enable_reply_preview(&self, session: &SessionRef) {
+        if let Ok(gateway) = self.route(&session.provider) {
+            gateway.enable_reply_preview(session);
+        }
+    }
+
+    fn reply_preview(&self, session: &SessionRef) -> Option<String> {
+        self.route(&session.provider).ok()?.reply_preview(session)
     }
 
     async fn observe(
@@ -524,6 +686,102 @@ mod router_tests {
         let message = error.to_string();
         assert!(message.contains("muse"), "{message}");
         assert!(message.contains("codex"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_agy_gateway, read_agy_model_efforts};
+    use std::path::PathBuf;
+
+    fn temp_state_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "central-bootstrap-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp state dir");
+        dir
+    }
+
+    fn test_binary() -> String {
+        option_env!("CARGO_BIN_EXE_central-server")
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .expect("current exe")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+    }
+
+    #[test]
+    fn load_agy_gateway_accepts_valid_config_and_rejects_invalid_fields() {
+        let dir = temp_state_dir("agy-valid");
+        let valid = serde_json::json!({
+            "binary": test_binary(),
+            "cli_version": "1.6.2",
+            "surveyed_models": ["gemini-4-neon"],
+            "sandbox": false,
+        });
+        std::fs::write(dir.join("agy.json"), valid.to_string()).expect("write valid agy.json");
+        assert!(load_agy_gateway(&dir).is_some());
+
+        let bad_version = serde_json::json!({
+            "binary": test_binary(),
+            "cli_version": "999.0.0",
+            "sandbox": false,
+        });
+        std::fs::write(dir.join("agy.json"), bad_version.to_string())
+            .expect("write bad version agy.json");
+        assert!(load_agy_gateway(&dir).is_none());
+
+        let non_bool_sandbox = serde_json::json!({
+            "binary": test_binary(),
+            "cli_version": "1.6.2",
+            "sandbox": "true",
+        });
+        std::fs::write(dir.join("agy.json"), non_bool_sandbox.to_string())
+            .expect("write non-bool sandbox agy.json");
+        assert!(load_agy_gateway(&dir).is_none());
+
+        let missing_binary = serde_json::json!({
+            "binary": "definitely-missing-agy-binary-xyz-12345",
+            "cli_version": "1.6.2",
+            "sandbox": false,
+        });
+        std::fs::write(dir.join("agy.json"), missing_binary.to_string())
+            .expect("write missing binary agy.json");
+        assert!(load_agy_gateway(&dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_agy_model_efforts_parses_valid_json_and_tolerates_missing_or_bad_json() {
+        let dir = temp_state_dir("agy-efforts");
+        assert!(read_agy_model_efforts(&dir).is_empty());
+
+        std::fs::write(dir.join("agy-model-efforts.json"), "{not-valid-json")
+            .expect("write bad efforts json");
+        assert!(read_agy_model_efforts(&dir).is_empty());
+
+        std::fs::write(
+            dir.join("agy-model-efforts.json"),
+            r#"{"gemini-4-neon":{"values":["low","high"],"default":"high"},"gemini-pro-orchestrator-neon":{"values":[],"default":null},"ignored":{"other":1}}"#,
+        )
+        .expect("write valid efforts json");
+        let parsed = read_agy_model_efforts(&dir);
+        assert_eq!(
+            parsed.get("gemini-4-neon").map(Vec::as_slice),
+            Some(&["low".to_string(), "high".to_string()][..])
+        );
+        assert_eq!(
+            parsed.get("gemini-pro-orchestrator-neon").map(Vec::as_slice),
+            Some(&[][..])
+        );
+        assert!(!parsed.contains_key("ignored"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -975,6 +1233,7 @@ pub async fn run(config: DaemonConfig) -> Result<(), BootstrapError> {
         observer_git,
     ));
     let drift_urgent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mcp_host = Arc::new(crate::mcp::CentralMcpHost::new(addr));
     let state = AppState {
         state_dir: config.state_dir.clone(),
         store,
@@ -998,6 +1257,7 @@ pub async fn run(config: DaemonConfig) -> Result<(), BootstrapError> {
         shutdown: Arc::new(std::sync::Mutex::new(Some(shutdown_tx))),
         scan_notify: Arc::clone(&scan_notify),
         workspace,
+        mcp_host: Arc::clone(&mcp_host),
         world_observer: Some(
             Arc::clone(&world_observer) as Arc<dyn central_application::ports::WorldObserver>
         ),
@@ -1014,8 +1274,8 @@ pub async fn run(config: DaemonConfig) -> Result<(), BootstrapError> {
     // per-attempt, never the repo). This is scratch isolation, not Git
     // sealing — worktrees stay on the workspace integration path.
     scan_config.scheduler.attempt_scratch_root = Some(config.state_dir.join("attempt-scratch"));
-    if scan_config.enabled() {
-        crate::scan::spawn_scan_loop(
+    let scan_handle = if scan_config.enabled() {
+        Some(crate::scan::spawn_scan_loop(
             Arc::clone(&state.store) as Arc<dyn central_application::ports::Store>,
             Arc::clone(&state.clock) as Arc<dyn central_application::ports::Clock>,
             Arc::clone(&state.ids) as Arc<dyn central_application::ports::IdSource>,
@@ -1028,19 +1288,47 @@ pub async fn run(config: DaemonConfig) -> Result<(), BootstrapError> {
                 as Arc<
                     dyn central_application::ports::workspace::WorkspaceManager,
                 >),
+            Some(Arc::clone(&mcp_host) as Arc<dyn central_application::ports::McpBridgeHost>),
             Some(Arc::clone(&world_observer) as Arc<dyn central_application::ports::WorldObserver>),
             Some(Arc::clone(&drift_urgent)),
             Some(Arc::clone(&state.sync_intake)),
-        );
-    }
+        ))
+    } else {
+        None
+    };
     eprintln!("central-server: listening on {addr}");
 
     let router = http::router(state);
     axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.await;
-        })
+        .with_graceful_shutdown(shutdown_signal(shutdown_rx))
         .await
         .map_err(BootstrapError::Io)?;
+    if let Some(handle) = scan_handle {
+        handle.abort();
+    }
+    mcp_host.revoke_all();
     Ok(())
+}
+
+async fn shutdown_signal(shutdown_rx: oneshot::Receiver<()>) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = shutdown_rx => {}
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }

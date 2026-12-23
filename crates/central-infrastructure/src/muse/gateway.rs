@@ -145,6 +145,7 @@ struct WireRoute {
 /// backs it. The process is supervised (identity-checked), so cancelling
 /// the session provably ends the process tree.
 struct ManagedSession {
+    preview: Option<crate::process::reply_preview::ReplyPreview>,
     session: SessionRef,
     identity: ProcessIdentity,
     profile: ResolvedProfile,
@@ -364,7 +365,12 @@ impl MuseGateway {
     /// Move newly arrived frames into the bounded buffer plus the request
     /// table. Stops at the first quiet window; a closed transport latches
     /// reconcile-required instead of losing events silently.
-    async fn pump(&self, client: &mut RpcClient<MuseStdio>) {
+    async fn pump(
+        &self,
+        client: &mut RpcClient<MuseStdio>,
+        attempt: AttemptId,
+        bound: Option<&str>,
+    ) {
         loop {
             match client.poll_event(Duration::from_millis(50)).await {
                 Ok(IncomingEvent::Request { id, method, params }) => {
@@ -399,6 +405,35 @@ impl MuseGateway {
                 }
                 Ok(IncomingEvent::Notification { method, params }) => {
                     let mut state = self.state.lock().expect("gateway state");
+                    if bound.is_some_and(|id| event_session(&params) == id) {
+                        if let Some(preview) = state
+                            .sessions
+                            .get_mut(&attempt)
+                            .and_then(|m| m.preview.as_mut())
+                        {
+                            let item = &params["item"];
+                            match method.as_str() {
+                                "item/started" | "item/updated" | "item/completed"
+                                    if item["kind"] == "agentMessage" =>
+                                {
+                                    if let Some(id) = item["itemId"].as_str() {
+                                        preview.begin(id, item["messagePhase"] != "commentary");
+                                    }
+                                }
+                                "item/delta"
+                                    if params["field"].as_str().unwrap_or("text") == "text" =>
+                                {
+                                    if let (Some(id), Some(delta)) =
+                                        (params["itemId"].as_str(), params["delta"].as_str())
+                                    {
+                                        preview.append(id, delta, false);
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     state.buffer.push(BufferedEvent {
                         id: None,
                         method,
@@ -453,7 +488,12 @@ impl MuseGateway {
             })
         })();
         if let Some(mut taken) = taken {
-            self.pump(&mut taken.attached.client).await;
+            self.pump(
+                &mut taken.attached.client,
+                taken.attempt_id,
+                taken.attached.server_session.as_deref(),
+            )
+            .await;
             self.restore_transport(taken);
         }
     }
@@ -629,7 +669,12 @@ impl MuseGateway {
                 DispatchError::Rejected("turn/start did not return a turn id".to_string())
             })?;
         taken.attached.last_turn = Some(turn_id.to_string());
-        self.pump(&mut taken.attached.client).await;
+        self.pump(
+            &mut taken.attached.client,
+            taken.attempt_id,
+            taken.attached.server_session.as_deref(),
+        )
+        .await;
         Ok(TurnRef {
             session: request.session.clone(),
             turn_id: turn_id.to_string(),
@@ -887,6 +932,7 @@ impl AgentGateway for MuseGateway {
         self.state.lock().expect("gateway state").sessions.insert(
             request.attempt_id,
             ManagedSession {
+                preview: None,
                 session: session.clone(),
                 identity,
                 profile: request.profile,
@@ -934,6 +980,28 @@ impl AgentGateway for MuseGateway {
             }
         }
         outcome
+    }
+
+    fn enable_reply_preview(&self, session: &SessionRef) {
+        let mut state = self.state.lock().expect("gateway state");
+        if let Some(managed) = state
+            .sessions
+            .values_mut()
+            .find(|managed| &managed.session == session)
+        {
+            managed.preview = Some(Default::default());
+        }
+    }
+
+    fn reply_preview(&self, session: &SessionRef) -> Option<String> {
+        let state = self.state.lock().expect("gateway state");
+        state
+            .sessions
+            .values()
+            .find(|managed| &managed.session == session)?
+            .preview
+            .as_ref()?
+            .display()
     }
 
     async fn observe(&self, session: &SessionRef) -> Result<Vec<Observation>, AppError> {
@@ -1025,6 +1093,22 @@ impl AgentGateway for MuseGateway {
                     observation.detail = usage_note(&event.method, &event.params);
                 } else if event.method == "turn/completed" {
                     observation.detail = turn_note(&event.params);
+                } else if event.method == "item/completed" {
+                    let item = &event.params["item"];
+                    if item["kind"] == "agentMessage"
+                        && item["messagePhase"] != "commentary"
+                        && item["cutOff"] != true
+                    {
+                        if let (Some(id), Some(text)) =
+                            (item["itemId"].as_str(), item["text"].as_str())
+                        {
+                            observation.dedup_key = format!("assistant.reply:{owner}:{id}");
+                            observation.detail = crate::codex::wire::sanitize_text(text)
+                                .chars()
+                                .take(65_536)
+                                .collect();
+                        }
+                    }
                 }
                 matched.push(observation);
             } else if owner.is_empty()

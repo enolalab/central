@@ -208,6 +208,13 @@ impl OwnedProcessSupervisor {
         if let Some(dir) = spec.working_dir.as_ref() {
             command.current_dir(dir);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Put every supervised child in its own process group so
+            // terminating it also reaps its descendants on Unix.
+            command.process_group(0);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -249,6 +256,8 @@ impl OwnedProcessSupervisor {
             Err(first) => match (self.creation_time)(pid) {
                 Ok(stamp) => stamp,
                 Err(second) => {
+                    #[cfg(unix)]
+                    kill_process_group(pid);
                     child.kill().ok();
                     for _ in 0..100 {
                         match child.try_wait() {
@@ -391,7 +400,11 @@ impl OwnedProcessSupervisor {
             }
         }
         // The kill goes through the owned handle (process object), never a
-        // bare PID, so a recycled PID cannot be hit here either.
+        // bare PID, so a recycled PID cannot be hit here either. On Unix,
+        // kill the child's own process group first while the unreaped handle
+        // guarantees `pgid == pid` has not been recycled.
+        #[cfg(unix)]
+        kill_process_group(entry.pid);
         entry
             .child
             .kill()
@@ -417,6 +430,48 @@ impl OwnedProcessSupervisor {
             kill_count: 1,
             detail: format!("terminated owned process {}", entry.pid),
         })
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 1 {
+            // SAFETY: caller only invokes this while the owned Child handle
+            // has not yet been reaped, so the child's process group id
+            // (`pgid == pid` from `process_group(0)`) cannot have been recycled.
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for OwnedProcessSupervisor {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in state.children.values_mut() {
+            if entry.exited.is_some() {
+                continue;
+            }
+            if matches!(entry.child.try_wait(), Ok(None)) {
+                #[cfg(unix)]
+                kill_process_group(entry.pid);
+                let _ = entry.child.kill();
+                for _ in 0..50 {
+                    match entry.child.try_wait() {
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                        _ => break,
+                    }
+                }
+            }
+            entry.exited = Some(-1);
+            entry.job = None;
+        }
     }
 }
 

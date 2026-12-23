@@ -1,5 +1,6 @@
 pub mod daemon;
 pub mod piped;
+pub(crate) mod reply_preview;
 pub mod supervisor;
 pub mod windows_job;
 

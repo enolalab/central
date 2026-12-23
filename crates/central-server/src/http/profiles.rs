@@ -31,11 +31,10 @@ pub struct CreateProfileBody {
     pub config: Option<serde_json::Value>,
 }
 
-pub(super) async fn capability_for(
-    state: &AppState,
+pub(super) fn resolved_profile_from_record(
     record: &UserProfileRecord,
-) -> serde_json::Value {
-    let profile = central_domain::ResolvedProfile {
+) -> central_domain::ResolvedProfile {
+    central_domain::ResolvedProfile {
         id: record
             .profile_id
             .parse()
@@ -48,7 +47,14 @@ pub(super) async fn capability_for(
         permissions: Vec::new(),
         fallbacks: Vec::new(),
         hash: central_domain::ContentHash::from_hex(format!("profile:{}", record.profile_id)),
-    };
+    }
+}
+
+pub(super) async fn capability_for(
+    state: &AppState,
+    record: &UserProfileRecord,
+) -> serde_json::Value {
+    let profile = resolved_profile_from_record(record);
     match state.agent.capabilities(&profile).await {
         Err(error) => serde_json::json!({
             "status": "unknown",

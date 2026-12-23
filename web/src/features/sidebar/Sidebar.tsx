@@ -107,8 +107,8 @@ export function Sidebar() {
           const leaderProfile = profiles.find((p) => p.profile_id === leaderProfileId);
           const accessMark = repo.leaderAccess
             ? repo.leaderAccess.readable
-              ? 'đọc mã ✓'
-              : 'không đọc mã'
+              ? 'workspace ✓'
+              : 'ngoài workspace'
             : '';
 
           return (

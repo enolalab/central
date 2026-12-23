@@ -5,6 +5,7 @@ import type {
   DriftCheckResponse,
   DriftPolicyView,
   EventView,
+  FsBrowseResponse,
   IntegrationRunBody,
   IntegrationRunResult,
   LeaderWorkspaceAccess,
@@ -120,6 +121,13 @@ export function createApiClient(getToken: () => string, fetchImpl: typeof fetch 
         'POST',
       ),
     listModels: () => request<{ items: ModelCatalogItem[] }>('/app/models'),
+    browseFs: (path?: string, showHidden = false) => {
+      const params = new URLSearchParams();
+      if (path) params.set('path', path);
+      if (showHidden) params.set('show_hidden', 'true');
+      const qs = params.toString();
+      return request<FsBrowseResponse>(`/app/fs/browse${qs ? `?${qs}` : ''}`);
+    },
     listProviderSettings: () => request<{ items: ProviderSettingItem[] }>('/app/provider-settings'),
     saveProviderSetting: (body: {
       provider: 'codex' | 'muse' | 'opencode' | 'agy';

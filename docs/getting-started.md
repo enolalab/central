@@ -45,7 +45,8 @@ preview, and a proposed plan appears only after validation.
 Leader turns keep the recent conversation and run in their own scratch
 directories. The chat header shows **Đọc được mã workspace** or
 **Không đọc được mã workspace · <lý do>**: the leader reads workspace
-code only for a local-checkout workspace with the Codex provider.
+code for a local-checkout workspace whenever the bound leader gateway
+enforces read-only sessions (Codex native/ACP, Muse ACP, OpenCode ACP).
 Once the chat has at least one turn and no plan is active, **Lập kế
 hoạch** sends your draft (or a default prompt) with planning intent;
 discussion alone never creates a plan. While planning, the status reads

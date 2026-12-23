@@ -379,6 +379,7 @@ fn leader_discussion_creates_only_a_pending_plan_until_the_user_approves() {
                 attempt,
                 reply: Some(reply.into()),
                 proposal,
+                committed_proposal: None,
                 error: None,
             },
         ] {
@@ -481,6 +482,7 @@ fn run_discussion_turn(
             attempt,
             reply: Some("Leader reply.".into()),
             proposal,
+            committed_proposal: None,
             error: None,
         },
         now(),
@@ -546,6 +548,7 @@ fn revise_turn_supersedes_pending_plan() {
             attempt,
             reply: Some("Revised the plan.".into()),
             proposal: Some(changed),
+            committed_proposal: None,
             error: None,
         },
         now(),
@@ -557,6 +560,58 @@ fn revise_turn_supersedes_pending_plan() {
     let turn = done.leader_discussion.last().expect("revise turn");
     assert_eq!(turn.intent, DiscussionIntent::Revise);
     assert_eq!(turn.proposal, Some(h2));
+}
+
+#[test]
+fn complete_leader_discussion_links_mcp_committed_proposal() {
+    let state = discussion_run();
+    let attempt = AttemptId::from_u128(255);
+    let mut next = state;
+    for command in [
+        Command::QueueLeaderDiscussion {
+            workspace_read_only: false,
+            intent: DiscussionIntent::Plan,
+            attempt,
+            message: "Plan this".into(),
+            input: "Conversation context".into(),
+        },
+        Command::StartDispatch {
+            attempt,
+            base_world: None,
+            declared_scope: Vec::new(),
+        },
+        Command::AttemptRunning {
+            attempt,
+            session: central_domain::AttemptSession {
+                provider: "codex".into(),
+                instance_epoch: "epoch".into(),
+                thread_id: "thread".into(),
+            },
+        },
+    ] {
+        next = decide(&next, &user(), &command, now()).unwrap().next;
+    }
+    let leader = central_domain::Actor {
+        id: user().id,
+        kind: central_domain::ActorKind::Leader,
+    };
+    let proposed = decide(&next, &leader, &Command::ProposePlan { plan: valid_plan() }, now()).unwrap();
+    let hash = proposed.next.pending_plan.clone().expect("pending hash");
+    let done = decide(
+        &proposed.next,
+        &user(),
+        &Command::CompleteLeaderDiscussion {
+            attempt,
+            reply: Some("Summarized plan after MCP tool commit.".into()),
+            proposal: None,
+            committed_proposal: Some(hash.clone()),
+            error: None,
+        },
+        now(),
+    )
+    .expect("complete turn with mcp committed proposal")
+    .next;
+    assert_eq!(done.leader_discussion.last().unwrap().proposal, Some(hash));
 }
 
 #[test]

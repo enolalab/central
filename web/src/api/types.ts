@@ -252,6 +252,25 @@ export interface LeaderWorkspaceAccess {
   reason?: string | null;
 }
 
+export interface FsBrowseRoot {
+  label: string;
+  path: string;
+}
+
+export interface FsBrowseEntry {
+  name: string;
+  path: string;
+  is_git: boolean;
+}
+
+export interface FsBrowseResponse {
+  current: string;
+  parent: string | null;
+  is_git: boolean;
+  roots: FsBrowseRoot[];
+  entries: FsBrowseEntry[];
+}
+
 export interface EventView {
   seq: number;
   run_id: string;

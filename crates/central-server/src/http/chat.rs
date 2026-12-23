@@ -165,13 +165,13 @@ pub async fn post_leader_chat(
     } else {
         (false, Vec::new())
     };
-    let (workspace_read_only, inspect_reason) =
-        leader_workspace_access(local_checkout, &record.provider);
+    let (has_workspace, inspect_reason) =
+        resolve_leader_workspace_access(&state, local_checkout, &record).await;
     let input = central_application::discussion::prompt(
         &snapshot,
         &message,
         &entries,
-        workspace_read_only,
+        has_workspace,
         inspect_reason,
         intent,
         body.assume,
@@ -193,7 +193,7 @@ pub async fn post_leader_chat(
                 expected_revision: Some(snapshot.revision),
                 command: central_domain::Command::QueueLeaderDiscussion {
                     attempt,
-                    workspace_read_only,
+                    workspace_read_only: false,
                     intent,
                     message,
                     input,
@@ -208,45 +208,37 @@ pub async fn post_leader_chat(
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::leader_workspace_access;
-
-    #[test]
-    fn local_checkout_with_codex_is_readable() {
-        let (readable, reason) = leader_workspace_access(true, "codex");
-        assert!(readable);
-        assert_eq!(reason, None);
-    }
-
-    #[test]
-    fn non_codex_provider_is_not_readable_with_reason() {
-        let (readable, reason) = leader_workspace_access(true, "claude");
-        assert!(!readable);
-        assert_eq!(reason, Some("provider không phải Codex"));
-    }
-
-    #[test]
-    fn non_checkout_is_not_readable_with_reason() {
-        let (readable, reason) = leader_workspace_access(false, "codex");
-        assert!(!readable);
-        assert_eq!(reason, Some("workspace không phải checkout local"));
+/// Expected workspace attachment for the next leader turn: attached directly
+/// when the workspace is a local directory and the bound leader's provider
+/// is available. Tool and network permissions are managed by the harness.
+pub fn leader_workspace_access(
+    local_workspace: bool,
+    provider_supported: bool,
+) -> (bool, Option<&'static str>) {
+    if local_workspace && provider_supported {
+        (true, None)
+    } else if !local_workspace {
+        (false, Some("workspace không phải thư mục local"))
+    } else {
+        (false, Some("leader model hiện tại chưa khả dụng"))
     }
 }
 
-/// Expected code-reading permission for the next leader turn: readable
-/// only when the workspace is a local checkout served by Codex.
-pub fn leader_workspace_access(
-    local_checkout: bool,
-    provider: &str,
+async fn resolve_leader_workspace_access(
+    state: &AppState,
+    local_workspace: bool,
+    record: &central_application::ports::store::UserProfileRecord,
 ) -> (bool, Option<&'static str>) {
-    if local_checkout && provider == "codex" {
-        (true, None)
-    } else if !local_checkout {
-        (false, Some("workspace không phải checkout local"))
-    } else {
-        (false, Some("provider không phải Codex"))
+    if !local_workspace {
+        return leader_workspace_access(false, false);
     }
+    let profile = super::profiles::resolved_profile_from_record(record);
+    let supported = state
+        .agent
+        .capabilities(&profile)
+        .await
+        .is_ok_and(|caps| caps.provider == record.provider);
+    leader_workspace_access(true, supported)
 }
 
 /// Expected code-reading permission for the next leader turn, served to
@@ -281,19 +273,21 @@ pub async fn get_leader_workspace_access(
                 .await
                 .map_err(app_error_response)?
                 .ok_or_else(|| {
-                    error_response(StatusCode::NOT_FOUND, "not_found", "leader profile is missing")
+                    error_response(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        "leader profile is missing",
+                    )
                 })?;
             let local_checkout = if auth.is_owner() {
                 let repository = snapshot.repository.clone();
-                tokio::task::spawn_blocking(move || {
-                    workspace_entries(FsPath::new(&repository)).0
-                })
-                .await
-                .unwrap_or_default()
+                tokio::task::spawn_blocking(move || workspace_entries(FsPath::new(&repository)).0)
+                    .await
+                    .unwrap_or_default()
             } else {
                 false
             };
-            leader_workspace_access(local_checkout, &record.provider)
+            resolve_leader_workspace_access(&state, local_checkout, &record).await
         }
     };
     Ok(Json(serde_json::json!({
@@ -303,12 +297,9 @@ pub async fn get_leader_workspace_access(
 }
 
 fn workspace_entries(root: &FsPath) -> (bool, Vec<String>) {
-    // Only inspect the root of a selected Git checkout. A worktree can
-    // have a regular .git file instead of a directory.
-    if !root.is_absolute()
-        || !std::fs::symlink_metadata(root.join(".git"))
-            .is_ok_and(|entry| entry.is_file() || entry.is_dir())
-    {
+    // Leader runs directly on any existing absolute local workspace directory;
+    // tool/network permissions are owned by the harness.
+    if !root.is_absolute() || !root.is_dir() {
         return (false, Vec::new());
     }
     let Ok(directory) = std::fs::read_dir(root) else {
@@ -337,4 +328,30 @@ fn workspace_entries(root: &FsPath) -> (bool, Vec<String>) {
     }
     entries.sort_unstable();
     (true, entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leader_workspace_access;
+
+    #[test]
+    fn local_workspace_with_supported_provider_is_accessible() {
+        let (readable, reason) = leader_workspace_access(true, true);
+        assert!(readable);
+        assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn unavailable_provider_is_not_accessible_with_reason() {
+        let (readable, reason) = leader_workspace_access(true, false);
+        assert!(!readable);
+        assert_eq!(reason, Some("leader model hiện tại chưa khả dụng"));
+    }
+
+    #[test]
+    fn non_local_workspace_is_not_accessible_with_reason() {
+        let (readable, reason) = leader_workspace_access(false, true);
+        assert!(!readable);
+        assert_eq!(reason, Some("workspace không phải thư mục local"));
+    }
 }

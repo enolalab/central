@@ -58,6 +58,11 @@ export function RepoDefaultsInspector() {
 
   const access = repos[selectedRepo]?.leaderAccess;
   const actionKey = `defaults:${selectedRepo}`;
+  const selectedLeaderProfile = profiles.find((p) => p.profile_id === leaderId);
+  const selectedWorkerProfile = profiles.find((p) => p.profile_id === workerId);
+  const hasUnsupportedProfile =
+    selectedLeaderProfile?.capability?.status === 'unsupported' ||
+    selectedWorkerProfile?.capability?.status === 'unsupported';
 
   return (
     <div className="flex flex-col gap-3 text-xs">
@@ -66,7 +71,10 @@ export function RepoDefaultsInspector() {
       </div>
       {access ? (
         <p className={access.readable ? 'text-[var(--teal-text)]' : 'text-[var(--muted)]'}>
-          Quyền đọc mã workspace: {access.readable ? 'Có thể đọc ✓' : `Không đọc được (${access.reason ?? 'giới hạn'})`}
+          Workspace Leader:{' '}
+          {access.readable
+            ? 'Trực tiếp trên workspace ✓ (quyền do harness quản lý)'
+            : `Chưa gắn workspace (${access.reason ?? 'giới hạn'})`}
         </p>
       ) : null}
 
@@ -109,6 +117,12 @@ export function RepoDefaultsInspector() {
           ))}
         </select>
       </label>
+
+      {hasUnsupportedProfile ? (
+        <p className="rounded-lg border border-[var(--amber)] bg-[var(--amber-soft)] px-2.5 py-1.5 text-[var(--amber-text)]">
+          Harness của profile đang chọn chưa được kích hoạt trên daemon (mở Cài đặt Agent → Harnesses trên daemon để kích hoạt và khởi động lại daemon).
+        </p>
+      ) : null}
 
       <Button
         variant="primary"

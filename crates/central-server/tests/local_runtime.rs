@@ -723,6 +723,7 @@ async fn resume_dispatch_failure_is_caller_visible_over_http() {
             central_infrastructure::workspace::GitWorkspaceManager::open(&dir)
                 .expect("test workspace manager"),
         ),
+        mcp_host: std::sync::Arc::new(central_server::mcp::CentralMcpHost::new_unbound()),
         world_observer: None,
         drift_urgent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
@@ -947,6 +948,7 @@ async fn history_reads_use_bounded_store_fetches() {
             central_infrastructure::workspace::GitWorkspaceManager::open(&dir)
                 .expect("test workspace manager"),
         ),
+        mcp_host: std::sync::Arc::new(central_server::mcp::CentralMcpHost::new_unbound()),
         world_observer: None,
         drift_urgent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };

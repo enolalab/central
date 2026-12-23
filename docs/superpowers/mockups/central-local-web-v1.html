@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Central · Prototype web local</title>
+<style>
+:root {
+  color-scheme: light; --ink:#172a36; --muted:#50646c; --paper:#f0f5f4;
+  --line:#cddbd9; --white:#fff; --blue:#195c68; --amber:#fff0cc;
+  font: 16px/1.55 "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing:border-box }
+body { margin:0; color:var(--ink); background:var(--paper) }
+button,textarea,input { font:inherit; color:inherit }
+button { cursor:pointer; border:1px solid var(--line); border-radius:8px; background:var(--white); padding:.54rem .88rem }
+button:hover { border-color:var(--blue) }
+button:focus-visible,textarea:focus-visible,input:focus-visible { outline:3px solid #398896; outline-offset:3px }
+[hidden] { display:none!important }
+header { background:var(--white); border-bottom:1px solid var(--line) }
+.bar { max-width:1160px; margin:auto; padding:1rem 1.5rem; display:flex; align-items:center; gap:1rem; flex-wrap:wrap }
+.brand { display:flex; align-items:center; gap:.65rem; margin-right:auto; font-weight:750; font-size:1.18rem }
+.mark { display:grid; place-items:center; width:32px; height:32px; border-radius:7px; background:var(--ink); color:white; font:700 17px ui-monospace,monospace }
+.switch { display:flex; gap:3px; background:var(--paper); padding:3px; border-radius:9px }
+.switch button { background:transparent; border-color:transparent; padding:.35rem .7rem }
+.switch [aria-pressed=true] { background:white; border-color:var(--line); font-weight:700 }
+.attention { background:var(--amber); border-color:#dec37e }
+main { max-width:1160px; padding:2.4rem 1.5rem; margin:auto }
+.eyebrow { color:var(--muted); font:700 .77rem ui-monospace,monospace; letter-spacing:.08em; text-transform:uppercase }
+h1,h2,p { margin:0 }
+h1 { font-size:clamp(1.9rem,5vw,3.1rem); line-height:1.12; letter-spacing:-.05em; margin:.35rem 0 1.45rem; overflow-wrap:anywhere }
+h2 { font-size:1.25rem; line-height:1.3 }
+p + p { margin-top:.65rem }
+.muted { color:var(--muted) }
+.card { background:white; border:1px solid var(--line); border-radius:14px; padding:1.4rem }
+.composer { max-width:830px }
+.context,.actions { display:flex; align-items:center; flex-wrap:wrap; gap:.55rem }
+.context { margin-bottom:1rem }
+.context button { background:var(--paper) }
+textarea { display:block; width:100%; min-height:125px; resize:vertical; padding:.9rem; border:1px solid var(--line); border-radius:8px; margin-bottom:1rem }
+fieldset { padding:0; margin:0; border:0; display:flex; flex-wrap:wrap; gap:.6rem 1.1rem }
+label { cursor:pointer }
+input { accent-color:var(--blue) }
+.submit { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:1rem; margin-top:1.2rem }
+.primary { background:var(--blue); color:white; border-color:var(--blue); font-weight:700 }
+.primary:hover { background:#134d57 }
+.notice { color:#75470a; margin-top:.75rem }
+.stack { display:grid; align-content:start; gap:1rem }
+.stack .card > * + *,dialog article > * + * { margin-top:.8rem }
+.timeline { list-style:none; padding:0; margin:0 }
+.timeline li { display:flex; align-items:start; gap:.6rem; padding:.65rem 0; border-bottom:1px solid var(--line) }
+.timeline li:last-child { border-bottom:0 }
+.timeline span { color:var(--blue); font:700 1rem ui-monospace,monospace }
+.room { position:relative; background:#364553; border-radius:14px; overflow:hidden }
+canvas { display:block; width:100%; image-rendering:pixelated }
+.desk { position:absolute; transform:translate(-50%, -50%); background:#172a36; color:white; border-color:#a8c2c5; font-size:clamp(.72rem,2vw,.96rem); white-space:nowrap }
+.room-dock { display:flex; justify-content:center; gap:.55rem; margin-top:.75rem; flex-wrap:wrap }
+dialog { color:var(--ink); background:white; border:1px solid var(--line); border-radius:14px; width:min(560px,calc(100% - 2rem)); max-height:90vh; padding:1.4rem }
+dialog::backdrop { background:#122832a8 }
+.dialog-title { display:flex; align-items:center; justify-content:space-between; gap:1rem; margin-bottom:1rem }
+.choices { display:grid; gap:.5rem }
+.choices button { text-align:left }
+code,pre { font-family:ui-monospace,monospace }
+pre { background:var(--paper); padding:.8rem; border-radius:7px; white-space:pre-wrap; overflow-wrap:anywhere }
+.result-line { border-bottom:1px solid var(--line); padding-bottom:.6rem }
+.workspace-bar { border-bottom:1px solid var(--line); background:#e3eeec }
+.workspace-bar .bar { padding-block:.55rem; flex-wrap:nowrap }
+.workspace-tabs { display:flex; gap:.35rem; min-width:0; overflow-x:auto; padding:4px }
+.workspace-tabs:empty { display:none }
+.workspace-tabs button { white-space:nowrap; background:transparent; border-color:transparent }
+.workspace-tabs [aria-selected=true] { background:var(--white); border-color:var(--line); color:var(--blue); font-weight:700 }
+#add-workspace { flex-shrink:0 }
+.workspace-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; align-items:start }
+.pane { min-width:0; padding:0; overflow:hidden }
+.pane-title { border-bottom:1px solid var(--line); padding:.9rem 1.15rem }
+.pane-content { padding:1.15rem }
+.conversation { display:grid; gap:.7rem; max-height:320px; overflow:auto; margin-bottom:1rem; overflow-wrap:anywhere }
+.conversation p { margin:0; padding:.7rem .8rem; border-radius:8px; background:var(--paper) }
+.conversation .from-user { background:#e1efed; margin-left:1rem }
+.conversation strong { display:block; margin-bottom:.15rem; font-size:.8rem }
+.pane .composer h1 { font-size:1.55rem; letter-spacing:-.035em; margin:0 0 .8rem }
+.pane .composer .card { border:0; padding:0; border-radius:0 }
+.worker-list { display:grid; gap:.55rem; margin-bottom:1rem }
+.worker-row { display:grid; grid-template-columns:auto minmax(0,1fr) auto; gap:.65rem; align-items:center; width:100%; text-align:left }
+.worker-row small { display:block; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.worker-row .badge { font-size:.78rem; color:var(--blue); text-align:right }
+.worker-icon { display:grid; place-items:center; width:28px; height:28px; background:#e1efed; border-radius:6px; font:700 .8rem ui-monospace,monospace }
+.chat-form textarea { min-height:72px }
+footer { max-width:1160px; margin:auto; padding:0 1.5rem 1.5rem; font-size:.83rem; color:var(--muted) }
+@media(max-width:760px) {
+  .workspace-grid { grid-template-columns:1fr }
+}
+@media(max-width:660px) {
+  .bar,main { padding-left:1rem; padding-right:1rem }
+  .room { min-height:205px }
+  .room canvas { height:100%; min-height:205px }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand"><span class="mark" aria-hidden="true">C</span> Central</div>
+    <nav class="switch" aria-label="Giao diện">
+      <button type="button" data-view="work">Công việc</button>
+      <button type="button" data-view="office">Văn phòng</button>
+    </nav>
+    <button id="attention" class="attention" hidden></button>
+  </div>
+</header>
+<div class="workspace-bar">
+  <div class="bar">
+    <div id="workspace-tabs" class="workspace-tabs" role="tablist" aria-label="Workspace"></div>
+    <button id="add-workspace" type="button">+ Workspace</button>
+  </div>
+</div>
+<main id="workspace-panel">
+  <section id="work">
+    <div class="workspace-grid">
+      <section class="card pane" aria-labelledby="leader-title">
+        <div class="pane-title"><h2 id="leader-title">Chat với leader</h2></div>
+        <div class="pane-content">
+          <div id="conversation" class="conversation" role="log" aria-label="Hội thoại với leader"></div>
+    <form id="composer" class="composer">
+      <h1><label for="request">Bạn muốn Central làm gì?</label></h1>
+      <div class="card">
+        <div class="context">
+          <button type="button" id="project">Chọn thư mục</button>
+          <button type="button" id="agent" hidden></button>
+        </div>
+        <textarea id="request" required placeholder="Ví dụ: Đổi nhãn nút Tải xuống thành Tải CSV."></textarea>
+        <button type="button" id="example">Dùng yêu cầu mẫu</button>
+        <div class="submit">
+          <fieldset aria-label="Cách giao việc">
+            <label><input type="radio" name="mode" value="plan" checked> Lập kế hoạch</label>
+            <label><input type="radio" name="mode" value="direct"> Chạy ngay</label>
+          </fieldset>
+          <button class="primary" id="submit">Lập kế hoạch</button>
+        </div>
+        <p class="notice" role="status" id="notice" hidden></p>
+      </div>
+    </form>
+          <form id="chat-form" class="chat-form" hidden>
+            <label for="chat-input">Nhắn cho leader</label>
+            <textarea id="chat-input" required placeholder="Hỏi về tiến độ hoặc kết quả…"></textarea>
+            <button class="primary">Gửi tin nhắn</button>
+          </form>
+        </div>
+      </section>
+      <section class="card pane" aria-labelledby="workers-title">
+        <div class="pane-title"><h2 id="workers-title">Workers</h2></div>
+        <div class="pane-content">
+          <div class="worker-list" id="worker-list"></div>
+          <section id="run" class="stack" hidden>
+            <div class="card" id="current"></div>
+            <section class="card"><h2>Tiến độ</h2><ol class="timeline" id="timeline"></ol></section>
+          </section>
+        </div>
+      </section>
+    </div>
+  </section>
+  <section id="office" hidden aria-label="Văn phòng pixel">
+    <p class="eyebrow">Văn phòng</p>
+    <h1 id="office-title">Chưa giao việc</h1>
+    <div class="room">
+      <canvas id="map" width="1024" height="580" aria-hidden="true"></canvas>
+      <button class="desk" style="left:24%;top:52%" data-open="leader">Leader</button>
+      <button class="desk" style="left:41%;top:42%" data-open="plan">Bảng kế hoạch</button>
+      <button class="desk" style="left:72%;top:52%" id="worker" data-open="worker">Worker</button>
+    </div>
+    <nav class="room-dock" aria-label="Công việc trong văn phòng">
+      <button data-view="work" id="work-link">Giao việc</button>
+      <button data-open="result" id="office-result" hidden>Xem kết quả</button>
+    </nav>
+  </section>
+</main>
+<footer>Prototype tương tác · Dữ liệu và thao tác được mô phỏng.</footer>
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <div class="dialog-title"><h2 id="dialog-title"></h2><form method="dialog"><button aria-label="Đóng">Đóng</button></form></div>
+  <article id="dialog-body"></article>
+</dialog>
+<script>
+const $ = selector => document.querySelector(selector);
+const ctx = $('#map').getContext('2d');
+const S = { selected: null, reduced: true, scenario: 'draft' };
+const people = [
+  { id: 'leader', x: 245, y: 211, shirt: '#517a88', hair: '#3c434d' },
+  { id: 'worker', x: 737, y: 211, shirt: '#66835c', hair: '#654639' },
+];
+const R=(x,y,w,h,c)=>{ctx.fillStyle=c;ctx.fillRect(Math.round(x),Math.round(y),w,h)};
+function text(t,x,y,c,size=12){ctx.fillStyle=c;ctx.font=`${size}px Consolas,monospace`;ctx.fillText(t,x,y)}
+function plant(x,y,size=1){ctx.save();ctx.translate(x,y);ctx.scale(size,size);R(-12,0,24,17,'#a27052');R(-15,-4,30,6,'#c89c76');R(-3,-34,6,31,'#54744c');R(-17,-24,14,13,'#64865a');R(3,-35,13,18,'#6c9061');R(-12,-42,12,17,'#83a56b');R(1,-20,17,9,'#76955f');ctx.restore()}
+function bookshelf(x,y){R(x,y,82,66,'#7d624e');R(x+5,y+5,72,24,'#b39671');R(x+5,y+35,72,25,'#b39671');for(let i=0;i<8;i++){const colors=['#6e8fa5','#ba7c61','#d0bb89','#8d9a78'];R(x+9+i*8,y+8,5,19-(i%3)*3,colors[i%4]);R(x+8+i*8,y+38,6,18-(i%2)*5,colors[(i+2)%4])}R(x-2,y+66,86,6,'#5d4b42')}
+function windowArt(x,y){R(x-5,y-4,135,78,'#56667a');R(x,y,125,66,'#a7c5d4');R(x+4,y+4,117,58,'#bbd5db');R(x+7,y+31,16,27,'#9ab5c2');R(x+26,y+22,23,36,'#91aabb');R(x+54,y+40,25,18,'#a1b8c0');R(x+86,y+26,22,32,'#91abba');R(x+60,y,5,66,'#718090');R(x,y+29,125,4,'#718090');R(x-7,y+66,139,9,'#d8cfb8');R(x+10,y+8,4,14,'#d8eced');R(x+17,y+8,18,4,'#d8eced')}
+function desk(p,t){const x=p.x,y=p.y;const selected=S.selected===p.id;const st=status(p.id);if(selected){ctx.strokeStyle='#f6e8a8';ctx.lineWidth=3;ctx.setLineDash([6,4]);ctx.strokeRect(x-79,y-63,158,135);ctx.setLineDash([])}R(x-70,y-38,144,59,'#705e50');R(x-72,y-45,144,52,'#c3a27b');R(x-67,y-41,134,41,'#d7b98f');R(x-67,y+20,10,12,'#69564a');R(x+53,y+20,10,12,'#69564a');R(x-70,y+7,144,9,'#9b7a58');R(x-25,y-69,48,33,'#354755');R(x-21,y-65,40,25,st.kind==='idle'?'#657480':'#91b8c6');if(st.kind!=='idle'){R(x-17,y-61,26,3,'#d8edda');R(x-17,y-54,32,2,'#bdd3c9');R(x-17,y-48,18,2,'#b1c9d0');if(st.kind==='working'&&Math.floor(t/500)%2===0)R(x+7,y-48,5,2,'#fff2ba')}R(x-4,y-36,8,8,'#415563');R(x-15,y-29,30,4,'#62717a');R(x-27,y-16,46,9,'#71808a');for(let i=0;i<8;i++)R(x-24+i*5,y-14,3,2,'#acb7ba');R(x+42,y-26,13,16,'#ede4ce');R(x+55,y-22,4,8,'#a28466');R(x-53,y-24,17,19,'#ecdfbd');R(x-50,y-20,11,2,'#bca88c');R(x-50,y-15,9,2,'#bca88c');R(x-25,y+16,50,38,'#536a78');R(x-22,y+18,44,31,'#637f8c');R(x-20,y+53,40,7,'#3f515e');R(x-3,y+58,6,13,'#455461');R(x-16,y+69,32,4,'#455461');if(S.scenario==='running'||S.scenario==='recovery'||p.id==='leader')person(p,t,st);}
+function person(p,t,st){const x=p.x,y=p.y;const bob=!S.reduced&&st.kind==='working'?Math.floor(t/400)%2:0;R(x-14,y+4+bob,28,29,p.shirt);R(x-15,y+31,12,10,'#44505d');R(x+3,y+31,12,10,'#44505d');R(x-15,y+39,12,5,'#303b49');R(x+3,y+39,12,5,'#303b49');R(x-14,y-24+bob,28,28,'#e5b78c');R(x-17,y-27+bob,34,12,p.hair);R(x-17,y-15+bob,7,12,p.hair);R(x+10,y-17+bob,7,11,p.hair);R(x-10,y-12+bob,4,4,'#42454b');R(x+6,y-12+bob,4,4,'#42454b');R(x-3,y-4+bob,7,3,'#bd8466');const typing=!S.reduced&&st.kind==='working'?Math.floor(t/200)%2*2:0;R(x-24,y+7-typing,10,12,'#e5b78c');R(x+14,y+7+typing,10,12,'#e5b78c');if(st.kind==='attention'){R(x+26,y-15,16,16,'#e7c66f');text('!',x+32,y-3,'#6c5023',13)}if(st.kind==='done'){R(x+24,y-12,17,16,'#91b694');text('✓',x+27,y+1,'#315d47',13)}}
+function draw(t=0){ctx.clearRect(0,0,1024,580);R(0,0,1024,580,'#364553');R(22,24,980,530,'#baa080');R(32,36,960,70,'#8b9da7');R(32,36,960,9,'#b6c1c0');R(32,103,960,12,'#566c78');R(32,115,960,425,'#d0b58c');for(let y=115;y<540;y+=28){R(32,y,960,1,'#b99c75');for(let x=32+(Math.floor(y/28)%2)*48;x<992;x+=96)R(x,y,1,28,'#bea17b')}R(32,530,960,10,'#9c805f');windowArt(118,37);windowArt(615,37);windowArt(805,37);bookshelf(36,52);plant(960,120,1.4);plant(90,494,1.6);plant(448,132,1.2);R(128,127,246,174,'#bba991');R(132,131,238,166,'#b8bec0');for(let y=138;y<290;y+=14)R(138,y,226,2,'#a9b1b6');R(127,126,248,3,'#d8d2bf');R(539,126,406,190,'#c5ad8b');R(544,131,396,180,'#cdb594');R(539,345,406,177,'#bcb4a2');R(544,350,396,167,'#c6bfaf');
+// Quiet shared space: table, sofa, pinboard, coffee station, plants.
+R(158,362,176,70,'#6e8790');R(153,357,186,49,'#7f9ba2');R(158,352,176,15,'#91a9ad');R(146,366,15,46,'#607b85');R(332,366,15,46,'#607b85');R(158,407,176,8,'#516a77');R(191,437,112,48,'#927255');R(186,431,122,42,'#dfc49b');R(194,473,9,17,'#785d47');R(290,473,9,17,'#785d47');R(230,438,18,14,'#ece5d1');R(248,442,5,6,'#ae9672');R(269,437,19,27,'#b08b63');R(273,441,11,19,'#e0cc9f');R(375,175,87,61,'#775e4c');R(381,181,75,49,'#b3a385');R(388,187,18,17,'#e7cc8e');R(416,185,26,20,'#d7e2d2');R(393,210,22,13,'#acbec1');R(421,212,24,11,'#e2b59b');R(386,409,78,58,'#a18565');R(382,403,86,12,'#dfc7a1');R(401,377,42,27,'#465963');R(407,381,28,9,'#6e8691');R(409,395,11,9,'#d8e0d5');R(431,395,9,9,'#b0a487');plant(440,501,1);text('CENTRAL',183,514,'#8b7559',15);
+people.forEach(p=>desk(p,t));R(22,24,10,530,'#566975');R(992,24,10,530,'#566975');R(22,544,980,10,'#566975');}
+
+const sample = 'Đổi nhãn nút Tải xuống thành Tải CSV.';
+const folders = ['Báo cáo nội bộ', 'Cửa hàng demo'];
+const agents = ['Muse Code', 'opencode', 'Codex'];
+const savedKey = 'central-local-web-prototype-v1';
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem(savedKey)) || {}; } catch {}
+const defaults = saved.defaults || {};
+const recent = saved.recent || [];
+let view = saved.view === 'office' ? 'office' : 'work';
+let project = recent[0] || '';
+let temporaryAgent = '';
+let job = null;
+let phase = 'draft';
+let messages = [];
+const workspaces = new Map();
+
+const phaseMessages = {
+  plan: 'Mình đã chuẩn bị kế hoạch. Bạn có thể xem lại trước khi worker bắt đầu.',
+  approval: 'Worker đã nhận việc và đang chờ bạn cho phép chạy kiểm tra.',
+  blocked: 'Worker đã dừng sau khi bạn từ chối yêu cầu chạy kiểm tra.',
+  result: 'Worker đã gửi kết quả. Bạn có thể xem các file thay đổi và quyết định có áp dụng hay không.',
+  applied: 'Đã áp dụng kết quả vào project trong kịch bản mẫu.',
+};
+
+function save() {
+  try { localStorage.setItem(savedKey, JSON.stringify({ view, defaults, recent })); } catch {}
+}
+function selectedAgent() {
+  return temporaryAgent || defaults[project] || agents[0];
+}
+function status(id) {
+  if (id === 'leader') return { kind: phase === 'plan' ? 'attention' : 'working' };
+  if (phase === 'approval') return { kind: 'attention' };
+  if (['result', 'applied'].includes(phase)) return { kind: 'done' };
+  return { kind: 'idle' };
+}
+function setPhase(next) {
+  phase = next;
+  if (phaseMessages[next]) messages.push({ speaker: 'Leader', body: phaseMessages[next] });
+  render();
+}
+function setMode(mode) {
+  $(`input[name=mode][value=${mode}]`).checked = true;
+  $('#submit').textContent = mode === 'plan' ? 'Lập kế hoạch' : 'Chạy ngay';
+}
+function selectWorkspace(name) {
+  if (name === project) return;
+  workspaces.set(project, {
+    temporaryAgent, job, phase, messages,
+    request: $('#request').value,
+    reply: $('#chat-input').value,
+    mode: $('input[name=mode]:checked').value,
+  });
+  const existing = workspaces.get(name);
+  const fromWelcome = !project;
+  project = name;
+  temporaryAgent = existing?.temporaryAgent || '';
+  job = existing?.job || null;
+  phase = existing?.phase || 'draft';
+  messages = existing?.messages || [];
+  if (!fromWelcome || existing) {
+    $('#request').value = existing?.request || '';
+    setMode(existing?.mode || 'plan');
+  }
+  $('#chat-input').value = existing?.reply || '';
+  $('#notice').hidden = true;
+  const index = recent.indexOf(name);
+  if (index !== -1) recent.splice(index, 1);
+  recent.unshift(name);
+  S.selected = null;
+  save();
+  render();
+}
+function renderTabs() {
+  const tablist = $('#workspace-tabs');
+  const hadFocus = tablist.contains(document.activeElement);
+  const openNames = folders.filter(name => recent.includes(name));
+  const tabs = openNames.map((name, index) => {
+    const tab = button(name, () => selectWorkspace(name));
+    tab.id = 'workspace-tab-' + index;
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-controls', 'workspace-panel');
+    tab.setAttribute('aria-selected', String(name === project));
+    tab.tabIndex = name === project ? 0 : -1;
+    tab.addEventListener('keydown', event => {
+      const positions = {
+        ArrowLeft: (index + openNames.length - 1) % openNames.length,
+        ArrowRight: (index + 1) % openNames.length,
+        Home: 0, End: openNames.length - 1,
+      };
+      if (!(event.key in positions)) return;
+      event.preventDefault();
+      selectWorkspace(openNames[positions[event.key]]);
+    });
+    return tab;
+  });
+  tablist.replaceChildren(...tabs);
+  const active = tabs.find(tab => tab.tabIndex === 0);
+  if (active) {
+    $('#workspace-panel').setAttribute('role', 'tabpanel');
+    $('#workspace-panel').setAttribute('aria-labelledby', active.id);
+    if (hadFocus) active.focus();
+  }
+}
+function element(tag, content, className) {
+  const node = document.createElement(tag);
+  node.textContent = content;
+  if (className) node.className = className;
+  return node;
+}
+function button(label, action, style = '') {
+  const control = element('button', label, style);
+  control.type = 'button';
+  control.addEventListener('click', action);
+  return control;
+}
+function actions(...controls) {
+  const row = element('div', '', 'actions');
+  row.append(...controls);
+  return row;
+}
+function open(title, ...contents) {
+  $('#dialog-title').textContent = title;
+  $('#dialog-body').replaceChildren(...contents);
+  if (!$('#dialog').open) $('#dialog').showModal();
+}
+function close() {
+  if ($('#dialog').open) $('#dialog').close();
+}
+function chooseProject() {
+  const ordered = [...new Set([...recent, ...folders])];
+  const choices = element('div', '', 'choices');
+  for (const name of ordered) {
+    const description = recent.includes(name) ? ' · Đã mở gần đây' : ' · Project Git';
+    choices.append(button(name + description, () => {
+      close();
+      selectWorkspace(name);
+      $('#workspace-tabs [aria-selected=true]')?.focus();
+    }));
+  }
+  choices.append(button('Ảnh cá nhân · Thư mục thông thường', () => {
+    $('#folder-error').hidden = false;
+  }));
+  const error = element('p', 'Thư mục này chưa phải project Git. Hãy chọn một thư mục khác.', 'notice');
+  error.id = 'folder-error';
+  error.setAttribute('role', 'status');
+  error.hidden = true;
+  open('Chọn thư mục', element('p', 'Chọn một thư mục mẫu trên máy.', 'muted'), choices, error);
+}
+function chooseAgent() {
+  const choices = element('div', '', 'choices');
+  for (const name of agents) {
+    const label = name + (name === (defaults[project] || agents[0]) ? ' · Mặc định của project' : '');
+    choices.append(button(label, () => {
+      temporaryAgent = name;
+      close();
+      render();
+    }));
+  }
+  open('Đổi agent', element('p', 'Lựa chọn áp dụng cho việc đang soạn.', 'muted'), choices,
+    button('Đặt ' + selectedAgent() + ' làm mặc định cho project này', () => {
+      defaults[project] = selectedAgent();
+      temporaryAgent = '';
+      save();
+      close();
+      render();
+    }));
+}
+function revise() {
+  const previous = job.request;
+  close();
+  job = null;
+  view = 'work';
+  save();
+  setPhase('draft');
+  $('#request').value = previous;
+  $('#request').focus();
+}
+function transition(next) {
+  close();
+  setPhase(next);
+  if (view === 'work') {
+    const heading = $('#current h2');
+    heading.tabIndex = -1;
+    heading.focus();
+  }
+}
+function planContent() {
+  const list = element('ol', '');
+  for (const step of ['Tìm thành phần liên quan trong project.', 'Thực hiện thay đổi trong phạm vi yêu cầu.', 'Kiểm tra và trình các thay đổi để bạn xem.']) {
+    list.append(element('li', step));
+  }
+  const parts = [element('h2', 'Kế hoạch đề xuất'), list];
+  if (phase === 'plan') {
+    parts.push(actions(button('Yêu cầu sửa', revise), button('Duyệt và chạy', () => transition('approval'), 'primary')));
+  }
+  return parts;
+}
+function permissionContent() {
+  return [
+    element('p', 'Agent muốn chạy kiểm tra có sẵn trong project. Lệnh chỉ chạy trong workspace của việc này.'),
+    element('pre', 'npm test -- --run report'),
+    actions(button('Từ chối', () => transition('blocked')), button('Cho phép một lần', () => transition('result'), 'primary')),
+  ];
+}
+function resultContent() {
+  const parts = [
+    element('p', 'Kết quả mẫu cho yêu cầu đổi nhãn nút.', 'muted'),
+    element('p', 'src/Report.tsx', 'result-line'),
+    element('pre', '- Tải xuống\n+ Tải CSV'),
+    element('p', '✓ Kiểm tra trang báo cáo đã đạt trong kịch bản mẫu.'),
+  ];
+  if (phase === 'applied') parts.push(element('p', 'Đã áp dụng vào ' + job.project + ' trong kịch bản mẫu.'));
+  if (phase === 'result') {
+    parts.push(actions(button('Yêu cầu chỉnh sửa', revise), button('Áp dụng vào project', () => {
+      setPhase('applied');
+      open('Đã áp dụng', ...resultContent());
+    }, 'primary')));
+  }
+  return parts;
+}
+function showDetails(panel) {
+  if (panel === 'plan') {
+    if (!job || job.mode === 'direct') {
+      open('Bảng kế hoạch', element('p', job ? 'Việc này được giao bằng Chạy ngay.' : 'Chưa có kế hoạch.'));
+    } else open('Bảng kế hoạch', ...planContent());
+  }
+  if (panel === 'worker') {
+    S.selected = 'worker';
+    draw();
+    if (phase === 'approval') open('Worker · Cần bạn duyệt', ...permissionContent());
+    else if (['result', 'applied'].includes(phase)) open('Kết quả', ...resultContent());
+    else open('Worker', element('p', phase === 'blocked' ? 'Đang dừng vì yêu cầu chạy kiểm tra đã bị từ chối.' : 'Đang chờ giao việc.'));
+  }
+  if (panel === 'leader') {
+    S.selected = 'leader';
+    draw();
+    const history = element('div', '', 'conversation');
+    fillConversation(history);
+    open('Chat với leader', history, button('Mở chat', () => {
+      close();
+      view = 'work';
+      save();
+      render();
+      $(job ? '#chat-input' : '#request').focus();
+    }, 'primary'));
+  }
+  if (panel === 'result') open('Kết quả', ...resultContent());
+}
+function fillConversation(container) {
+  const items = messages.length ? messages : [{
+    speaker: 'Leader',
+    body: 'Bạn có thể mô tả việc cần làm ở đây. Mình sẽ theo dõi cùng bạn.',
+  }];
+  container.replaceChildren(...items.map(message => {
+    const bubble = element('p', '', message.speaker === 'Bạn' ? 'from-user' : '');
+    bubble.append(element('strong', message.speaker), message.body);
+    return bubble;
+  }));
+  container.scrollTop = container.scrollHeight;
+}
+function renderConversation() {
+  fillConversation($('#conversation'));
+}
+function renderWorkers() {
+  const labels = {
+    draft: 'Chờ giao việc', plan: 'Chờ duyệt kế hoạch', approval: 'Cần bạn duyệt',
+    blocked: 'Đã dừng', result: 'Đã gửi kết quả', applied: 'Đã hoàn tất',
+  };
+  function row(number, detail, label, action) {
+    const control = button('', action, 'worker-row');
+    const name = element('span', '');
+    name.append(element('strong', 'Worker ' + number), element('small', detail));
+    control.append(element('span', String(number), 'worker-icon'), name, element('span', label, 'badge'));
+    return control;
+  }
+  $('#worker-list').replaceChildren(
+    row(1, job ? job.agent + ' · ' + job.request : 'Chưa có việc', labels[phase], () => {
+      if (!job) {
+        open('Worker 1', element('p', 'Chưa có việc được giao.'));
+        return;
+      }
+      const heading = $('#current h2');
+      heading.tabIndex = -1;
+      heading.focus();
+    }),
+    row(2, 'Chưa có việc', 'Đang rảnh', () => open('Worker 2', element('p', 'Chưa có việc được giao.'))),
+  );
+}
+function render() {
+  renderTabs();
+  $('#work').hidden = view !== 'work';
+  $('#office').hidden = view !== 'office';
+  for (const control of document.querySelectorAll('.switch [data-view]')) {
+    control.setAttribute('aria-pressed', String(control.dataset.view === view));
+  }
+  $('#project').textContent = project ? project + ' ▾' : 'Chọn thư mục';
+  $('#agent').hidden = !project;
+  $('#agent').textContent = selectedAgent() + ' · Đổi';
+  $('#composer').hidden = Boolean(job);
+  $('#chat-form').hidden = !job;
+  $('#run').hidden = !job;
+  renderConversation();
+  renderWorkers();
+  $('#attention').hidden = !['plan', 'approval'].includes(phase);
+  $('#attention').textContent = phase === 'plan' ? 'Cần bạn xử lý · Duyệt kế hoạch' : 'Cần bạn xử lý · Duyệt yêu cầu';
+  $('#office-title').textContent = job?.request || 'Chưa giao việc';
+  $('#work-link').textContent = job ? 'Xem tiến độ' : 'Giao việc';
+  $('#office-result').hidden = !['result', 'applied'].includes(phase);
+  $('#worker').textContent = phase === 'approval' ? 'Worker · Cần duyệt' : 'Worker';
+  S.scenario = ['approval', 'result', 'applied', 'blocked'].includes(phase) ? 'running' : 'draft';
+  draw();
+  if (!job) return;
+  let card;
+  switch (phase) {
+    case 'plan': card = planContent(); break;
+    case 'approval': card = [element('h2', 'Chờ bạn duyệt'), ...permissionContent()]; break;
+    case 'blocked': card = [element('h2', 'Đã dừng'), element('p', 'Bạn đã từ chối yêu cầu chạy kiểm tra.'), button('Sửa yêu cầu', revise)]; break;
+    case 'result': card = [element('h2', 'Sẵn sàng để bạn xem'), ...resultContent()]; break;
+    case 'applied': card = [element('h2', 'Đã áp dụng'), ...resultContent(), button('Giao việc khác', () => {
+      job = null;
+      temporaryAgent = '';
+      $('#request').value = '';
+      setMode('plan');
+      setPhase('draft');
+      $('#request').focus();
+    })]; break;
+  }
+  $('#current').replaceChildren(...card);
+  const steps = ['Đã nhận yêu cầu'];
+  if (job.mode === 'plan') steps.push(phase === 'plan' ? 'Chờ duyệt kế hoạch' : 'Đã duyệt kế hoạch');
+  if (phase !== 'plan') steps.push('Worker đã nhận việc');
+  if (phase === 'approval') steps.push('Chờ cho phép chạy kiểm tra');
+  if (phase === 'blocked') steps.push('Đã từ chối quyền chạy kiểm tra');
+  if (['result', 'applied'].includes(phase)) steps.push('Đã kiểm tra thay đổi mẫu');
+  if (phase === 'applied') steps.push('Đã áp dụng');
+  $('#timeline').replaceChildren(...steps.map((step, index) => {
+    const item = element('li', '');
+    const icon = element('span', index === steps.length - 1 && ['approval', 'plan'].includes(phase) ? '○' : '✓');
+    icon.setAttribute('aria-hidden', 'true');
+    item.append(icon, step);
+    return item;
+  }));
+}
+$('#dialog').addEventListener('close', () => { S.selected = null; draw(); });
+for (const control of document.querySelectorAll('[data-view]')) {
+  control.addEventListener('click', () => {
+    view = control.dataset.view;
+    save();
+    render();
+    if (control.id === 'work-link') $('.switch [data-view=work]').focus();
+  });
+}
+for (const control of document.querySelectorAll('[data-open]')) {
+  control.addEventListener('click', () => showDetails(control.dataset.open));
+}
+$('#project').addEventListener('click', chooseProject);
+$('#add-workspace').addEventListener('click', chooseProject);
+$('#agent').addEventListener('click', chooseAgent);
+$('#attention').addEventListener('click', () => showDetails(phase === 'plan' ? 'plan' : 'worker'));
+$('#example').addEventListener('click', () => { $('#request').value = sample; $('#request').focus(); });
+$('#composer').addEventListener('change', () => {
+  $('#submit').textContent = $('input[name=mode]:checked').value === 'plan' ? 'Lập kế hoạch' : 'Chạy ngay';
+});
+$('#composer').addEventListener('submit', event => {
+  event.preventDefault();
+  const request = $('#request').value.trim();
+  if (!request) {
+    $('#notice').textContent = 'Nhập việc bạn muốn giao.';
+    $('#notice').hidden = false;
+    $('#request').focus();
+    return;
+  }
+  if (!project) {
+    chooseProject();
+    return;
+  }
+  const mode = $('input[name=mode]:checked').value;
+  job = { request, mode, project, agent: selectedAgent() };
+  messages.push({ speaker: 'Bạn', body: request });
+  transition(mode === 'plan' ? 'plan' : 'approval');
+});
+$('#chat-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const input = $('#chat-input');
+  const body = input.value.trim();
+  if (!body) return;
+  messages.push({ speaker: 'Bạn', body });
+  messages.push({ speaker: 'Leader', body: phaseMessages[phase] });
+  input.value = '';
+  renderConversation();
+  input.focus();
+});
+render();
+</script>
+</body>
+</html>

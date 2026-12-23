@@ -1,3 +1,5 @@
+pub mod acp;
+pub mod agy;
 pub mod artifacts;
 pub mod checks;
 pub mod codex;

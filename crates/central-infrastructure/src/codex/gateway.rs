@@ -18,8 +18,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use central_application::contracts::{
     AppError, CancelObservation, Capabilities, DispatchError, ExecutionRef, ExternalAnswer,
-    ExternalRequest, OpenSession, ProcessIdentity, ProcessSpec, ReconcileEvidence, SendTurn,
-    SessionRef, TurnRef,
+    ExternalRequest, McpEndpoint, OpenSession, ProcessIdentity, ProcessSpec, ReconcileEvidence,
+    SendTurn, SessionRef, TurnRef, DELIVERY_PUSH_FEATURE, MCP_STREAMABLE_HTTP_FEATURE,
 };
 use central_application::ports::{AgentGateway, ProcessSupervisor};
 use central_domain::{
@@ -140,10 +140,12 @@ struct WireRoute {
 /// gateway was built with a [`PipedSpawner`], the session additionally
 /// owns the stdio pipes the RPC attach rides on.
 struct ManagedSession {
+    preview: Option<crate::process::reply_preview::ReplyPreview>,
     session: SessionRef,
     identity: ProcessIdentity,
     profile: ResolvedProfile,
     workspace: String,
+    workspace_read_only: bool,
     resume_from: Option<SessionRef>,
     io: Mutex<Option<AttachedTransport>>,
 }
@@ -338,6 +340,7 @@ impl CodexGateway {
             local: managed.session.clone(),
             profile: managed.profile.clone(),
             workspace: managed.workspace.clone(),
+            workspace_read_only: managed.workspace_read_only,
             resume_from: managed.resume_from.clone(),
             sandbox_refused: false,
             attached,
@@ -366,7 +369,12 @@ impl CodexGateway {
     /// Move newly arrived frames into the bounded buffer plus the request
     /// table. Stops at the first quiet window; a closed transport latches
     /// reconcile-required instead of losing events silently.
-    async fn pump(&self, client: &mut RpcClient<ChildStdio>) {
+    async fn pump(
+        &self,
+        client: &mut RpcClient<ChildStdio>,
+        attempt: AttemptId,
+        bound: Option<&str>,
+    ) {
         loop {
             match client.poll_event(Duration::from_millis(50)).await {
                 Ok(IncomingEvent::Request { id, method, params }) => {
@@ -401,6 +409,38 @@ impl CodexGateway {
                 }
                 Ok(IncomingEvent::Notification { method, params }) => {
                     let mut state = self.state.lock().expect("gateway state");
+                    if bound.is_some_and(|id| {
+                        params["threadId"]
+                            .as_str()
+                            .or_else(|| params["thread_id"].as_str())
+                            == Some(id)
+                    }) {
+                        if let Some(preview) = state
+                            .sessions
+                            .get_mut(&attempt)
+                            .and_then(|m| m.preview.as_mut())
+                        {
+                            let item = &params["item"];
+                            match method.as_str() {
+                                "item/started" | "item/completed"
+                                    if item["type"] == "agentMessage" =>
+                                {
+                                    if let Some(id) = item["id"].as_str() {
+                                        preview.begin(id, item["phase"] != "commentary");
+                                    }
+                                }
+                                "item/agentMessage/delta" => {
+                                    if let (Some(id), Some(delta)) =
+                                        (params["itemId"].as_str(), params["delta"].as_str())
+                                    {
+                                        preview.append(id, delta, true);
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     state.buffer.push(BufferedEvent {
                         id: None,
                         method,
@@ -449,13 +489,19 @@ impl CodexGateway {
                 local: managed.session.clone(),
                 profile: managed.profile.clone(),
                 workspace: managed.workspace.clone(),
+                workspace_read_only: managed.workspace_read_only,
                 resume_from: managed.resume_from.clone(),
                 sandbox_refused: false,
                 attached,
             })
         })();
         if let Some(mut taken) = taken {
-            self.pump(&mut taken.attached.client).await;
+            self.pump(
+                &mut taken.attached.client,
+                taken.attempt_id,
+                taken.attached.server_thread.as_deref(),
+            )
+            .await;
             self.restore_transport(taken);
         }
     }
@@ -538,14 +584,19 @@ impl CodexGateway {
             }
             id.to_string()
         } else {
+            let (sandbox, approval) = if taken.workspace_read_only {
+                ("read-only", "never")
+            } else {
+                ("workspace-write", "on-request")
+            };
             let result = client
                 .request(
                     "thread/start",
                     serde_json::json!({
                         "model": taken.profile.model,
                         "cwd": taken.workspace,
-                        "sandbox": "workspace-write",
-                        "approvalPolicy": "on-request",
+                        "sandbox": sandbox,
+                        "approvalPolicy": approval,
                         "ephemeral": false,
                         "allowProviderModelFallback": false,
                         "config": { "model_reasoning_effort": taken.profile.effort },
@@ -554,7 +605,12 @@ impl CodexGateway {
                 )
                 .await
                 .map_err(Self::into_dispatch)?;
-            if let Err(error) = ensure_workspace_write(&result) {
+            let policy = if taken.workspace_read_only {
+                ensure_read_only(&result, &taken.workspace)
+            } else {
+                ensure_workspace_write(&result)
+            };
+            if let Err(error) = policy {
                 taken.sandbox_refused = true;
                 return Err(error);
             }
@@ -615,7 +671,12 @@ impl CodexGateway {
         let turn_id = result["turn"]["id"].as_str().ok_or_else(|| {
             DispatchError::Rejected("turn/start did not return a turn id".to_string())
         })?;
-        self.pump(&mut taken.attached.client).await;
+        self.pump(
+            &mut taken.attached.client,
+            taken.attempt_id,
+            taken.attached.server_thread.as_deref(),
+        )
+        .await;
         Ok(TurnRef {
             session: request.session.clone(),
             turn_id: turn_id.to_string(),
@@ -676,6 +737,19 @@ fn ensure_workspace_write(result: &serde_json::Value) -> Result<(), DispatchErro
     }
 }
 
+fn ensure_read_only(result: &serde_json::Value, workspace: &str) -> Result<(), DispatchError> {
+    if result["sandbox"]["type"] == "readOnly"
+        && result["sandbox"]["networkAccess"].as_bool() == Some(false)
+        && result["approvalPolicy"] == "never"
+        && result["cwd"] == workspace
+    {
+        return Ok(());
+    }
+    Err(DispatchError::Rejected(
+        "app-server did not confirm the requested workspace, read-only sandbox, disabled network and approval policy; refusing to start the turn".to_string(),
+    ))
+}
+
 /// Session plus frozen dispatch inputs carried across a blocking gateway
 /// call. The transport inside is owned by the caller for the duration —
 /// never shared, never held across a lock.
@@ -684,6 +758,7 @@ struct TakenSession {
     local: SessionRef,
     profile: ResolvedProfile,
     workspace: String,
+    workspace_read_only: bool,
     resume_from: Option<SessionRef>,
     sandbox_refused: bool,
     attached: AttachedTransport,
@@ -738,6 +813,9 @@ impl AgentGateway for CodexGateway {
             "item/commandExecution/requestApproval".to_string(),
             "item/tool/requestUserInput".to_string(),
             "serverRequest/resolved".to_string(),
+            central_application::contracts::WORKSPACE_READ_ONLY_FEATURE.to_string(),
+            MCP_STREAMABLE_HTTP_FEATURE.to_string(),
+            DELIVERY_PUSH_FEATURE.to_string(),
         ];
         for model in &self.config.surveyed_models {
             features.push(format!("model:{model}"));
@@ -749,13 +827,68 @@ impl AgentGateway for CodexGateway {
         })
     }
 
-    async fn open(&self, request: OpenSession) -> Result<SessionRef, AppError> {
+    async fn open(&self, mut request: OpenSession) -> Result<SessionRef, AppError> {
         self.ensure_compatible()?;
+        let mut args = self.config.app_server_args.clone();
+        if request.workspace_read_only {
+            let root = std::path::Path::new(&request.workspace);
+            if request.resume_from.is_some() || !root.is_absolute() || !root.is_dir() {
+                return Err(AppError::Capability(
+                    "read-only discussion requires a fresh session in a local directory".into(),
+                ));
+            }
+            request.workspace = root
+                .canonicalize()
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .ok_or_else(|| {
+                    AppError::Capability("cannot resolve the read-only workspace".into())
+                })?;
+            // Disable configured integrations that can execute outside the shell sandbox.
+            args.extend(
+                [
+                    "-c",
+                    "mcp_servers={}",
+                    "-c",
+                    "allow_login_shell=false",
+                    "--disable",
+                    "hooks",
+                    "--disable",
+                    "plugins",
+                    "--disable",
+                    "shell_snapshot",
+                    "--disable",
+                    "request_permissions_tool",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        let mut env = Vec::new();
+        if let Some(endpoint) = &request.mcp_endpoint {
+            validate_mcp_endpoint(endpoint)?;
+            let name = &endpoint.server_name;
+            env.push((
+                "CENTRAL_MCP_BEARER_TOKEN".to_string(),
+                endpoint.bearer_token.clone(),
+            ));
+            args.extend([
+                "-c".to_string(),
+                format!("mcp_servers.{name}.url=\"{}\"", endpoint.url),
+                "-c".to_string(),
+                format!("mcp_servers.{name}.bearer_token_env_var=\"CENTRAL_MCP_BEARER_TOKEN\""),
+                "-c".to_string(),
+                format!("mcp_servers.{name}.enabled=true"),
+                "-c".to_string(),
+                format!("mcp_servers.{name}.startup_timeout_sec=10"),
+                "-c".to_string(),
+                format!("mcp_servers.{name}.tool_timeout_sec=180"),
+            ]);
+        }
         let spec = ProcessSpec {
             program: self.config.binary.clone(),
-            args: self.config.app_server_args.clone(),
+            args,
             working_dir: None,
-            env: Vec::new(),
+            env,
         };
         // Prefer owned pipes: the session is correlation-bound to the
         // process from birth either way, but only the piped attach can
@@ -804,10 +937,12 @@ impl AgentGateway for CodexGateway {
         self.state.lock().expect("gateway state").sessions.insert(
             request.attempt_id,
             ManagedSession {
+                preview: None,
                 session: session.clone(),
                 identity,
                 profile: request.profile,
                 workspace: request.workspace,
+                workspace_read_only: request.workspace_read_only,
                 resume_from: request.resume_from,
                 io: Mutex::new(io),
             },
@@ -829,7 +964,7 @@ impl AgentGateway for CodexGateway {
         self.restore_transport(taken);
         if sandbox_refused {
             if let Err(DispatchError::Rejected(message)) = &outcome {
-                // These messages are fixed strings from ensure_workspace_write;
+                // These messages are fixed strings from the sandbox policy checks;
                 // do not log arbitrary app-server payloads or credentials.
                 eprintln!("central: attempt {}: {message}", request.attempt_id);
             }
@@ -851,6 +986,28 @@ impl AgentGateway for CodexGateway {
             }
         }
         outcome
+    }
+
+    fn enable_reply_preview(&self, session: &SessionRef) {
+        let mut state = self.state.lock().expect("gateway state");
+        if let Some(managed) = state
+            .sessions
+            .values_mut()
+            .find(|managed| &managed.session == session)
+        {
+            managed.preview = Some(Default::default());
+        }
+    }
+
+    fn reply_preview(&self, session: &SessionRef) -> Option<String> {
+        let state = self.state.lock().expect("gateway state");
+        state
+            .sessions
+            .values()
+            .find(|managed| &managed.session == session)?
+            .preview
+            .as_ref()?
+            .display()
     }
 
     async fn observe(&self, session: &SessionRef) -> Result<Vec<Observation>, AppError> {
@@ -961,6 +1118,18 @@ impl AgentGateway for CodexGateway {
                 // path, and unknown stays unknown until then.
                 if event.method == "thread/tokenUsage/updated" {
                     observation.detail = usage_note(&event.params);
+                } else if event.method == "item/completed" {
+                    let item = &event.params["item"];
+                    if item["type"] == "agentMessage" && item["phase"] != "commentary" {
+                        if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str())
+                        {
+                            observation.dedup_key = format!("assistant.reply:{thread}:{id}");
+                            observation.detail = super::wire::sanitize_text(text)
+                                .chars()
+                                .take(65_536)
+                                .collect();
+                        }
+                    }
                 }
                 matched.push(observation);
             } else if thread.is_empty()
@@ -1143,6 +1312,12 @@ impl AgentGateway for CodexGateway {
                 .map(|(attempt_id, managed)| (*attempt_id, managed.session.clone()));
             match found {
                 Some((attempt_id, local)) => {
+                    let managed = state.sessions.get(&attempt_id).expect("session live");
+                    if managed.workspace_read_only && route.kind == InboxKind::Approval {
+                        return Err(DispatchError::Rejected(
+                            "read-only leader sessions cannot approve elevated permissions".into(),
+                        ));
+                    }
                     let attached = state
                         .sessions
                         .get(&attempt_id)
@@ -1155,12 +1330,12 @@ impl AgentGateway for CodexGateway {
                                     .to_string(),
                             )
                         })?;
-                    let managed = state.sessions.get(&attempt_id).expect("session live");
                     TakenSession {
                         attempt_id,
                         local,
                         profile: managed.profile.clone(),
                         workspace: managed.workspace.clone(),
+                        workspace_read_only: managed.workspace_read_only,
                         resume_from: managed.resume_from.clone(),
                         sandbox_refused: false,
                         attached,
@@ -1320,5 +1495,144 @@ impl AgentGateway for CodexGateway {
                 identity.pid
             ),
         })
+    }
+}
+
+fn validate_mcp_endpoint(endpoint: &McpEndpoint) -> Result<(), AppError> {
+    if endpoint.server_name.is_empty()
+        || endpoint.server_name.len() > 64
+        || !endpoint
+            .server_name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return Err(AppError::Capability(
+            "invalid MCP server name for Codex config".to_string(),
+        ));
+    }
+    if !endpoint.url.starts_with("http://127.0.0.1:")
+        || endpoint
+            .url
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\'' | '\\'))
+    {
+        return Err(AppError::Capability(
+            "MCP endpoint URL must be a plain loopback http://127.0.0.1:<port> URL".to_string(),
+        ));
+    }
+    if endpoint.bearer_token.is_empty()
+        || endpoint
+            .bearer_token
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(AppError::Capability(
+            "MCP bearer token must be non-empty without whitespace or control characters"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+    use central_application::contracts::ProcessState;
+    use central_domain::{ContentHash, ProfileId, ResolvedProfile, Timestamp};
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Default)]
+    struct RecordingSupervisor {
+        spawned: StdMutex<Vec<ProcessSpec>>,
+    }
+
+    #[async_trait]
+    impl ProcessSupervisor for RecordingSupervisor {
+        async fn spawn(&self, spec: &ProcessSpec) -> Result<ProcessIdentity, AppError> {
+            self.spawned.lock().unwrap().push(spec.clone());
+            Ok(ProcessIdentity {
+                pid: 42,
+                created_at: Timestamp::from_millis(1),
+                ownership_id: "codex-mcp-test".to_string(),
+            })
+        }
+
+        async fn inspect(&self, _: &ProcessIdentity) -> Result<ProcessState, AppError> {
+            Ok(ProcessState::Running)
+        }
+
+        async fn terminate(&self, _: &ProcessIdentity) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    fn sample_profile() -> ResolvedProfile {
+        ResolvedProfile {
+            id: ProfileId::new(),
+            provider: "codex".to_string(),
+            model: "gpt-5".to_string(),
+            effort: "low".to_string(),
+            skills: Vec::new(),
+            subagents: Vec::new(),
+            permissions: Vec::new(),
+            fallbacks: Vec::new(),
+            hash: ContentHash::from_hex("codex-mcp-test"),
+        }
+    }
+
+    #[tokio::test]
+    async fn capabilities_advertise_mcp_and_delivery_push() {
+        let supervisor = Arc::new(RecordingSupervisor::default());
+        let gateway = CodexGateway::new(supervisor, CodexConfig::default());
+        let caps = gateway.capabilities(&sample_profile()).await.unwrap();
+        assert!(caps.features.iter().any(|f| f == MCP_STREAMABLE_HTTP_FEATURE));
+        assert!(caps.features.iter().any(|f| f == DELIVERY_PUSH_FEATURE));
+    }
+
+    #[tokio::test]
+    async fn read_only_open_clears_user_mcps_and_keeps_bearer_token_out_of_argv() {
+        let supervisor = Arc::new(RecordingSupervisor::default());
+        let gateway = CodexGateway::new(supervisor.clone(), CodexConfig::default());
+        let secret = "super-secret-lease-token-987654";
+        let temp = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        gateway
+            .open(OpenSession {
+                attempt_id: AttemptId::new(),
+                profile: sample_profile(),
+                workspace: temp,
+                workspace_read_only: true,
+                resume_from: None,
+                mcp_endpoint: Some(McpEndpoint {
+                    url: "http://127.0.0.1:4567/mcp/central".to_string(),
+                    bearer_token: secret.to_string(),
+                    server_name: "central".to_string(),
+                }),
+            })
+            .await
+            .unwrap();
+        let spawned = supervisor.spawned.lock().unwrap();
+        assert_eq!(spawned.len(), 1);
+        let spec = &spawned[0];
+        let clear_pos = spec.args.iter().position(|a| a == "mcp_servers={}").unwrap();
+        let url_pos = spec
+            .args
+            .iter()
+            .position(|a| a == "mcp_servers.central.url=\"http://127.0.0.1:4567/mcp/central\"")
+            .unwrap();
+        assert!(clear_pos < url_pos, "mcp_servers={{}} must precede central override");
+        assert!(spec
+            .args
+            .iter()
+            .any(|a| a == "mcp_servers.central.bearer_token_env_var=\"CENTRAL_MCP_BEARER_TOKEN\""));
+        for arg in &spec.args {
+            assert!(
+                !arg.contains(secret),
+                "bearer token leaked into process argv: {arg}"
+            );
+        }
+        assert!(spec
+            .env
+            .iter()
+            .any(|(k, v)| k == "CENTRAL_MCP_BEARER_TOKEN" && v == secret));
     }
 }

@@ -1,4 +1,4 @@
-//! Owner-only browser settings for the three supported harnesses.
+//! Owner-only browser settings for the supported harnesses.
 //! The same files remain the source of truth at boot; running sessions
 //! keep their gateway and are never replaced by editing these settings.
 
@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use central_infrastructure::{codex, muse, opencode};
+use central_infrastructure::{agy, codex, muse, opencode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -29,16 +29,18 @@ enum Provider {
     Codex,
     Muse,
     Opencode,
+    Agy,
 }
 
 impl Provider {
-    const ALL: [Self; 3] = [Self::Codex, Self::Muse, Self::Opencode];
+    const ALL: [Self; 4] = [Self::Codex, Self::Muse, Self::Opencode, Self::Agy];
 
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Muse => "muse",
             Self::Opencode => "opencode",
+            Self::Agy => "agy",
         }
     }
 
@@ -47,6 +49,7 @@ impl Provider {
             Self::Codex => codex::version::CLI_VERSION_ALLOWLIST,
             Self::Muse => muse::version::CLI_VERSION_ALLOWLIST,
             Self::Opencode => opencode::version::CLI_VERSION_ALLOWLIST,
+            Self::Agy => agy::version::CLI_VERSION_ALLOWLIST,
         }
     }
 
@@ -55,6 +58,7 @@ impl Provider {
             Self::Codex => codex::SUPPORTED_CLI_VERSION,
             Self::Muse => muse::SUPPORTED_CLI_VERSION,
             Self::Opencode => opencode::SUPPORTED_CLI_VERSION,
+            Self::Agy => agy::SUPPORTED_CLI_VERSION,
         }
     }
 }
@@ -110,6 +114,10 @@ pub async fn models(
         .ok()
         .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
         .unwrap_or_default();
+    let agy_efforts = fs::read_to_string(state.state_dir.join("agy-model-efforts.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
+        .unwrap_or_default();
     let mut items = Vec::new();
     for provider in &state.providers {
         // Capabilities is a passive gateway read keyed by provider. It
@@ -140,6 +148,9 @@ pub async fn models(
         }
         if provider == "codex" && !codex_efforts.is_empty() {
             item["reasoning_efforts"] = serde_json::json!(codex_efforts);
+        }
+        if provider == "agy" && !agy_efforts.is_empty() {
+            item["reasoning_efforts"] = serde_json::json!(agy_efforts);
         }
         items.push(item);
     }

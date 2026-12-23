@@ -135,7 +135,25 @@ pub fn spawn_detached(
             }
             command.creation_flags(flags);
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            let _ = breakaway;
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `setsid()` is async-signal-safe and detaches the daemon
+            // from the caller's process group and controlling terminal.
+            unsafe {
+                command.pre_exec(|| {
+                    extern "C" {
+                        fn setsid() -> i32;
+                    }
+                    if setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
         let _ = breakaway;
         Ok(command.spawn()?)
     };

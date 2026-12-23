@@ -1076,10 +1076,18 @@ pub fn decide(
             attempt,
             reply,
             proposal,
+            committed_proposal,
             error,
-        } => {
-            complete_leader_discussion(state, actor, *attempt, reply, proposal.as_ref(), error, now)
-        }
+        } => complete_leader_discussion(
+            state,
+            actor,
+            *attempt,
+            reply,
+            proposal.as_ref(),
+            committed_proposal.as_ref(),
+            error,
+            now,
+        ),
         Command::RecordExternalChange { snapshot, change } => {
             record_external_change(state, actor, snapshot, change, now)
         }
@@ -2040,12 +2048,14 @@ fn queue_leader_discussion(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn complete_leader_discussion(
     state: &RunState,
     actor: &Actor,
     attempt: AttemptId,
     reply: &Option<String>,
     proposal: Option<&PlanDocumentV1>,
+    committed_proposal: Option<&PlanHash>,
     error: &Option<String>,
     now: Timestamp,
 ) -> Result<Decision, DomainError> {
@@ -2098,6 +2108,12 @@ fn complete_leader_discussion(
         decision.next.pending_plan = proposed.next.pending_plan;
         decision.events.extend(proposed.events);
         decision.next.leader_discussion[position].proposal = decision.next.pending_plan.clone();
+    } else if state.leader_discussion[position].intent != crate::DiscussionIntent::Discuss {
+        if let Some(hash) = committed_proposal {
+            if state.pending_plan.as_ref() == Some(hash) {
+                decision.next.leader_discussion[position].proposal = Some(hash.clone());
+            }
+        }
     }
     let item = &mut decision.next.leader_discussion[position];
     item.reply.clone_from(reply);
